@@ -1,5 +1,6 @@
 mod eval;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -67,7 +68,7 @@ enum Command {
         /// Include raw citation strings in TEI XML output.
         #[arg(long)]
         raw_citations: bool,
-        /// Output file (for single PDF) or output directory (for batch directory).
+        /// Output file for a single PDF, or a batch directory mirroring the input tree.
         #[arg(long, short)]
         output: Option<PathBuf>,
         /// Number of parallel worker threads (defaults to Rayon default).
@@ -362,23 +363,20 @@ fn cmd_process(
         bail!("no PDF files found under {}", input.display());
     }
     let out_dir = output.unwrap_or(input);
+    let destinations = batch_destinations(input, out_dir, &pdfs, format)?;
     fs::create_dir_all(out_dir)?;
-    let ext = match format {
-        OutputFormat::Json => "json",
-        OutputFormat::Tei => "tei.xml",
-    };
 
     let t0 = Instant::now();
     let results: Vec<Result<()>> = pdfs
         .par_iter()
-        .map(|pdf| {
+        .zip(&destinations)
+        .map(|(pdf, dest)| {
             let rendered = render_single_pdf(&engine, pdf, mode, format, pretty, &tei_opts)?;
-            let stem = pdf
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("document");
-            let dest = out_dir.join(format!("{stem}.{ext}"));
-            fs::write(&dest, rendered).with_context(|| format!("writing {}", dest.display()))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            fs::write(dest, rendered).with_context(|| format!("writing {}", dest.display()))?;
             Ok(())
         })
         .collect();
@@ -402,6 +400,34 @@ fn cmd_process(
         ok_count as f64 / dt.as_secs_f64().max(1e-9),
     );
     Ok(())
+}
+
+fn batch_destinations(
+    input: &Path,
+    out_dir: &Path,
+    pdfs: &[PathBuf],
+    format: OutputFormat,
+) -> Result<Vec<PathBuf>> {
+    let ext = match format {
+        OutputFormat::Json => "json",
+        OutputFormat::Tei => "tei.xml",
+    };
+    let mut inputs_by_output = HashMap::new();
+    let mut destinations = Vec::with_capacity(pdfs.len());
+    for pdf in pdfs {
+        let relative = pdf.strip_prefix(input)?;
+        let dest = out_dir.join(relative.with_extension(ext));
+        if let Some(other) = inputs_by_output.insert(dest.clone(), pdf) {
+            bail!(
+                "output collision: {} and {} both map to {}",
+                other.display(),
+                pdf.display(),
+                dest.display()
+            );
+        }
+        destinations.push(dest);
+    }
+    Ok(destinations)
 }
 
 fn render_single_pdf(
@@ -575,5 +601,48 @@ fn fmt_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_outputs_keep_nested_pdfs_distinct_in_both_formats() -> Result<()> {
+        let input = Path::new("input");
+        let pdfs = [
+            input.join("paper.pdf"),
+            input.join("journal/paper.PDF"),
+            input.join("conference/2026/paper.pdf"),
+        ];
+        for (format, ext) in [(OutputFormat::Json, "json"), (OutputFormat::Tei, "tei.xml")] {
+            // With no --output, the default writes beside each input PDF.
+            for output in [Path::new("output"), input] {
+                assert_eq!(
+                    batch_destinations(input, output, &pdfs, format)?,
+                    [
+                        output.join(format!("paper.{ext}")),
+                        output.join(format!("journal/paper.{ext}")),
+                        output.join(format!("conference/2026/paper.{ext}")),
+                    ],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_duplicate_destination_before_processing() {
+        let input = Path::new("input");
+        let pdfs = [
+            input.join("journal/paper.pdf"),
+            input.join("journal/paper.PDF"),
+        ];
+        let error = batch_destinations(input, Path::new("output"), &pdfs, OutputFormat::Tei)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("output collision"));
+        assert!(error.contains("paper.tei.xml"));
     }
 }
