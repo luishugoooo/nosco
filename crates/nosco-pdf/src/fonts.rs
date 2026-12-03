@@ -587,191 +587,25 @@ fn fix_decoded_text(text: Cow<'_, str>, math_sym: bool) -> Cow<'_, str> {
 }
 
 fn tex_encoding(name: &str) -> Option<[&'static [u8]; 256]> {
-    let name = name.to_ascii_lowercase();
-    if name.starts_with("mathgreek") {
-        return Some(encodings()[b"Symbol".as_slice()]);
-    }
-    if ["cmsy", "cmbsy", "lmsy"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-    {
-        let mut table = [b".notdef".as_slice(); 256];
-        let oms: &[&[u8]] = &[
-            b"minus", b"periodcentered", b"multiply", b"asteriskmath", b"divide", b"diamondmath",
-            b"plusminus", b"minusplus", b"circleplus", b"circleminus", b"circlemultiply",
-            b"circledivide", b"circledot", b"circlecopyrt", b"openbullet", b"bullet",
-            b"equivasymptotic", b"equivalence", b"reflexsubset", b"reflexsuperset", b"lessequal",
-            b"greaterequal", b"precedesequal", b"followsequal", b"similar", b"approxequal",
-            b"propersubset", b"propersuperset", b"lessmuch", b"greatermuch", b"precedes",
-            b"follows", b"arrowleft", b"arrowright", b"arrowup", b"arrowdown", b"arrowboth",
-            b"arrownortheast", b"arrowsoutheast", b"similarequal", b"arrowdblleft",
-            b"arrowdblright", b"arrowdblup", b"arrowdbldown", b"arrowdblboth", b"arrownorthwest",
-            b"arrowsouthwest", b"proportional", b"prime", b"infinity", b"element", b"owner",
-            b"triangle", b"triangleinv", b"negationslash", b"mapsto", b"universal", b"existential",
-            b"logicalnot", b"emptyset", b"Rfraktur", b"Ifraktur", b"latticetop", b"perpendicular",
-            b"aleph",
-            // 65..=90 are calligraphic A..Z in OMS; keep ASCII letters so formulas stay legible.
-            b"A", b"B", b"C", b"D", b"E", b"F", b"G", b"H", b"I", b"J", b"K", b"L", b"M", b"N",
-            b"O", b"P", b"Q", b"R", b"S", b"T", b"U", b"V", b"W", b"X", b"Y", b"Z",
-            b"union", b"intersection", b"unionmulti", b"logicaland", b"logicalor", b"turnstileleft",
-            b"turnstileright", b"floorleft", b"floorright", b"ceilingleft", b"ceilingright",
-            b"braceleft", b"braceright", b"angbracketleft", b"angbracketright", b"bar", b"bardbl",
-            b"arrowbothv", b"arrowdblbothv", b"backslash", b"wreathproduct", b"radical",
-            b"coproduct", b"nabla", b"integral", b"unionsq", b"intersectionsq", b"subsetsqequal",
-            b"supersetsqequal", b"section", b"dagger", b"daggerdbl", b"paragraph", b"club",
-            b"diamond", b"heart", b"spade",
-        ];
-        table[..oms.len()].copy_from_slice(oms);
-        return Some(table);
-    }
-    if ["cmex", "lmex"].iter().any(|prefix| name.starts_with(prefix)) {
-        let mut table = [b".notdef".as_slice(); 256];
-        let omx: &[(usize, &[u8])] = &[
-            (0x00, b"parenleftbig"), (0x01, b"parenrightbig"), (0x02, b"bracketleftbig"),
-            (0x03, b"bracketrightbig"), (0x04, b"floorleftbig"), (0x05, b"floorrightbig"),
-            (0x06, b"ceilingleftbig"), (0x07, b"ceilingrightbig"), (0x08, b"braceleftbig"),
-            (0x09, b"bracerightbig"), (0x0a, b"angbracketleftbig"), (0x0b, b"angbracketrightbig"),
-            (0x0c, b"vextendsingle"), (0x0d, b"vextenddouble"), (0x0e, b"slashbig"),
-            (0x0f, b"backslashbig"), (0x10, b"parenleftBig"), (0x11, b"parenrightBig"),
-            (0x12, b"parenleftbigg"), (0x13, b"parenrightbigg"), (0x14, b"bracketleftbigg"),
-            (0x15, b"bracketrightbigg"), (0x16, b"floorleftbigg"), (0x17, b"floorrightbigg"),
-            (0x18, b"ceilingleftbigg"), (0x19, b"ceilingrightbigg"), (0x1a, b"braceleftbigg"),
-            (0x1b, b"bracerightbigg"), (0x1c, b"angbracketleftbigg"), (0x1d, b"angbracketrightbigg"),
-            (0x20, b"parenleftBigg"), (0x21, b"parenrightBigg"), (0x22, b"bracketleftBigg"),
-            (0x23, b"bracketrightBigg"), (0x24, b"floorleftBigg"), (0x25, b"floorrightBigg"),
-            (0x26, b"ceilingleftBigg"), (0x27, b"ceilingrightBigg"), (0x28, b"braceleftBigg"),
-            (0x29, b"bracerightBigg"), (0x30, b"parenlefttp"), (0x31, b"parenrighttp"),
-            (0x32, b"bracketlefttp"), (0x33, b"bracketrighttp"), (0x34, b"bracketleftbt"),
-            (0x35, b"bracketrightbt"), (0x36, b"bracketleftex"), (0x37, b"bracketrightex"),
-            (0x38, b"bracelefttp"), (0x39, b"bracerighttp"), (0x3a, b"braceleftbt"),
-            (0x3b, b"bracerightbt"), (0x3c, b"braceleftmid"), (0x3d, b"bracerightmid"),
-            (0x3e, b"braceex"), (0x40, b"parenleftbt"), (0x41, b"parenrightbt"),
-            (0x42, b"parenleftex"), (0x43, b"parenrightex"), (0x48, b"contourintegraltext"),
-            (0x49, b"contourintegraldisplay"), (0x4a, b"circledottext"),
-            (0x4b, b"circledotdisplay"), (0x4c, b"circleplustext"), (0x4d, b"circleplusdisplay"),
-            (0x4e, b"circlemultiplytext"), (0x4f, b"circlemultiplydisplay"),
-            (0x50, b"summationtext"), (0x51, b"producttext"), (0x52, b"integraltext"),
-            (0x53, b"uniontext"), (0x54, b"intersectiontext"), (0x55, b"unionmultitext"),
-            (0x56, b"logicalandtext"), (0x57, b"logicalortext"), (0x58, b"summationdisplay"),
-            (0x59, b"productdisplay"), (0x5a, b"integraldisplay"), (0x5b, b"uniondisplay"),
-            (0x5c, b"intersectiondisplay"), (0x5d, b"unionmultidisplay"),
-            (0x5e, b"logicalanddisplay"), (0x5f, b"logicalordisplay"), (0x60, b"coproducttext"),
-            (0x61, b"coproductdisplay"), (0x62, b"hatwide"), (0x63, b"hatwider"),
-            (0x64, b"hatwidest"), (0x65, b"tildewide"), (0x66, b"tildewider"),
-            (0x67, b"tildewidest"), (0x70, b"radicalbig"), (0x71, b"radicalBig"),
-            (0x72, b"radicalbigg"), (0x73, b"radicalBigg"), (0x74, b"radicalbt"),
-            (0x75, b"radicalvertex"), (0x76, b"radicaltp"),
-        ];
-        for &(code, glyph) in omx {
-            table[code] = glyph;
-        }
-        return Some(table);
-    }
-    if name.starts_with("msbm") {
-        let mut table = encodings()[b"StandardEncoding".as_slice()];
-        table[0x7e] = b"bar";
-        return Some(table);
-    }
-    let roman = [
-        "cmr", "cmb", "cmti", "cmsl", "cmss", "lmr", "lmb", "lmsans", "sfrm", "sfbx", "sfti",
+    const FAMILIES: &[(&[&str], &[u8])] = &[
+        (&["mathgreek"], b"Symbol"),
+        (&["cmsy", "cmbsy", "lmsy"], b"TeX-OMS"),
+        (&["cmex", "lmex"], b"TeX-OMX"),
+        (&["msbm"], b"TeX-MSBM"),
+        (&["cmmi", "cmmib", "lmmi"], b"TeX-OML"),
+        (
+            &[
+                "cmr", "cmb", "cmti", "cmsl", "cmss", "lmr", "lmb", "lmsans", "sfrm", "sfbx",
+                "sfti",
+            ],
+            b"TeX-OT1",
+        ),
     ];
-    let math = ["cmmi", "cmmib", "lmmi"];
-    let use_math = math.iter().any(|prefix| name.starts_with(prefix));
-    if !use_math && !roman.iter().any(|prefix| name.starts_with(prefix)) {
-        return None;
-    }
-    let mut table = encodings()[b"StandardEncoding".as_slice()];
-    let low: &[&[u8]] = if use_math {
-        &[
-            b"Gamma",
-            b"Delta",
-            b"Theta",
-            b"Lambda",
-            b"Xi",
-            b"Pi",
-            b"Sigma",
-            b"Upsilon",
-            b"Phi",
-            b"Psi",
-            b"Omega",
-            b"alpha",
-            b"beta",
-            b"gamma",
-            b"delta",
-            b"epsilon",
-            b"zeta",
-            b"eta",
-            b"theta",
-            b"iota",
-            b"kappa",
-            b"lambda",
-            b"mu",
-            b"nu",
-            b"xi",
-            b"pi",
-            b"rho",
-            b"sigma",
-            b"tau",
-            b"upsilon",
-            b"phi",
-            b"chi",
-            b"psi",
-            b"omega",
-            b"varepsilon",
-            b"vartheta",
-            b"varpi",
-            b"varrho",
-            b"varsigma",
-            b"varphi",
-        ]
-    } else {
-        &[
-            b"Gamma",
-            b"Delta",
-            b"Theta",
-            b"Lambda",
-            b"Xi",
-            b"Pi",
-            b"Sigma",
-            b"Upsilon",
-            b"Phi",
-            b"Psi",
-            b"Omega",
-            b"ff",
-            b"fi",
-            b"fl",
-            b"ffi",
-            b"ffl",
-            b"dotlessi",
-            b"dotlessj",
-            b"grave",
-            b"acute",
-            b"caron",
-            b"breve",
-            b"macron",
-            b"ring",
-            b"cedilla",
-            b"germandbls",
-            b"ae",
-            b"oe",
-            b"oslash",
-            b"AE",
-            b"OE",
-            b"Oslash",
-        ]
-    };
-    table[..low.len()].copy_from_slice(low);
-    if !use_math {
-        table[92] = b"quotedblleft";
-        table[94] = b"circumflex";
-        table[95] = b"dotaccent";
-        table[123] = b"endash";
-        table[124] = b"emdash";
-        table[125] = b"hungarumlaut";
-        table[126] = b"tilde";
-        table[127] = b"dieresis";
-    }
-    Some(table)
+    let name = name.to_ascii_lowercase();
+    FAMILIES
+        .iter()
+        .find(|(prefixes, _)| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        .and_then(|(_, encoding)| encodings().get(encoding).copied())
 }
 
 fn remove_subset_prefix(name: &[u8]) -> &[u8] {
@@ -847,10 +681,16 @@ fn glyph_text(name: &[u8]) -> Option<String> {
             b"intersectionsq" => "⊓",
             b"subsetsqequal" => "⊑",
             b"supersetsqequal" => "⊒",
-            b"angbracketleft" | b"angbracketleftbig" | b"angbracketleftBig"
-            | b"angbracketleftbigg" | b"angbracketleftBigg" => "⟨",
-            b"angbracketright" | b"angbracketrightbig" | b"angbracketrightBig"
-            | b"angbracketrightbigg" | b"angbracketrightBigg" => "⟩",
+            b"angbracketleft"
+            | b"angbracketleftbig"
+            | b"angbracketleftBig"
+            | b"angbracketleftbigg"
+            | b"angbracketleftBigg" => "⟨",
+            b"angbracketright"
+            | b"angbracketrightbig"
+            | b"angbracketrightBig"
+            | b"angbracketrightbigg"
+            | b"angbracketrightBigg" => "⟩",
             b"floorleft" | b"floorleftbig" | b"floorleftBig" | b"floorleftbigg"
             | b"floorleftBigg" => "⌊",
             b"floorright" | b"floorrightbig" | b"floorrightBig" | b"floorrightbigg"
@@ -920,8 +760,8 @@ fn glyph_text(name: &[u8]) -> Option<String> {
             | b"parenrighttp" | b"parenrightbt" => ")",
             b"bracketleftbig" | b"bracketleftBig" | b"bracketleftbigg" | b"bracketleftBigg"
             | b"bracketlefttp" | b"bracketleftbt" => "[",
-            b"bracketrightbig" | b"bracketrightBig" | b"bracketrightbigg"
-            | b"bracketrightBigg" | b"bracketrighttp" | b"bracketrightbt" => "]",
+            b"bracketrightbig" | b"bracketrightBig" | b"bracketrightbigg" | b"bracketrightBigg"
+            | b"bracketrighttp" | b"bracketrightbt" => "]",
             b"braceleftbig" | b"braceleftBig" | b"braceleftbigg" | b"braceleftBigg"
             | b"bracelefttp" | b"braceleftmid" | b"braceleftbt" => "{",
             b"bracerightbig" | b"bracerightBig" | b"bracerightbigg" | b"bracerightBigg"
@@ -1151,7 +991,10 @@ mod tests {
 
     #[test]
     fn pua_and_tex_math_fonts() {
-        assert_eq!(normalize("\u{f8eb}\u{f8f6}\u{f8ee}\u{f8f9}".chars()), "()[]");
+        assert_eq!(
+            normalize("\u{f8eb}\u{f8f6}\u{f8ee}\u{f8f9}".chars()),
+            "()[]"
+        );
         assert_eq!(fix_decoded_text(Cow::Borrowed("\u{f061}"), false), "α");
         assert_eq!(fix_decoded_text(Cow::Borrowed("ffi"), true), "");
         assert_eq!(fix_decoded_text(Cow::Borrowed("ffi"), false), "ffi");

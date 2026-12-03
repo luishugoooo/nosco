@@ -343,6 +343,8 @@ fn sample_layout() -> LayoutDocument {
     };
     LayoutDocument {
         pages: vec![PageInfo {
+            extraction_status: Default::default(),
+            error: None,
             number: 1,
             width: 100.0,
             height: 120.0,

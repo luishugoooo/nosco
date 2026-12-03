@@ -1,15 +1,25 @@
+mod evidence;
 mod frontmatter;
+
+use evidence::{finish_publication_date, select_header_evidence};
+pub use evidence::{inspect_layout, inspect_pdf_bytes, inspect_pdf_file};
 
 use frontmatter::*;
 
 use std::collections::{HashMap, HashSet};
-use std::{path::{Path, PathBuf}, sync::LazyLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use nosco_crf::DecodeScratch;
 use nosco_features::{
-    extract_header_features, extract_reference_segmenter_input, extract_segmentation_input,
+    Geometry, extract_header_features, extract_reference_segmenter_input,
+    extract_segmentation_input_with_geometry,
 };
-use nosco_models::{Affiliation, BibItem, Document, Footnote, Header, Person};
+use nosco_models::{
+    Affiliation, BibItem, Document, ExtractionStatus, ExtractionSummary, Footnote, Header, Person,
+};
 use nosco_pdf::{
     BoundingBox, ExtractOptions, LayoutDocument, PageInfo, extract_from_bytes,
     extract_from_bytes_with_options, extract_from_file, extract_from_file_with_options,
@@ -48,6 +58,7 @@ static FOOTNOTE_LABEL: LazyLock<Regex> =
 static CROSSMARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcheck\s+for\s+updates\b").unwrap());
 
+pub const HEADER_SAMPLE_PAGES: usize = 8;
 const HEADER_OPTIONS: ExtractOptions = ExtractOptions { max_pages: Some(8) };
 const HEADER_TOKEN_LIMIT: usize = 2500;
 
@@ -169,10 +180,20 @@ impl Engine {
     }
 
     pub fn process_header_file(&self, path: &Path) -> Result<Header, EngineError> {
-        self.process_header_layout_with_stem(
-            &extract_from_file_with_options(path, HEADER_OPTIONS)?,
+        self.process_header_file_with_summary(path)
+            .map(|(header, _)| header)
+    }
+
+    pub fn process_header_file_with_summary(
+        &self,
+        path: &Path,
+    ) -> Result<(Header, ExtractionSummary), EngineError> {
+        let layout = extract_from_file_with_options(path, HEADER_OPTIONS)?;
+        let header = self.process_header_layout_with_stem(
+            &layout,
             path.file_stem().and_then(|stem| stem.to_str()),
-        )
+        )?;
+        Ok((header, layout.extraction_summary()))
     }
 
     pub fn process_header_bytes(&self, bytes: &[u8]) -> Result<Header, EngineError> {
@@ -180,7 +201,17 @@ impl Engine {
     }
 
     pub fn process_references_file(&self, path: &Path) -> Result<Vec<BibItem>, EngineError> {
-        self.process_references_layout(&extract_from_file(path)?)
+        self.process_references_file_with_summary(path)
+            .map(|(references, _)| references)
+    }
+
+    pub fn process_references_file_with_summary(
+        &self,
+        path: &Path,
+    ) -> Result<(Vec<BibItem>, ExtractionSummary), EngineError> {
+        let layout = extract_from_file(path)?;
+        let references = self.process_references_layout(&layout)?;
+        Ok((references, layout.extraction_summary()))
     }
 
     pub fn process_references_bytes(&self, bytes: &[u8]) -> Result<Vec<BibItem>, EngineError> {
@@ -188,7 +219,10 @@ impl Engine {
     }
 
     pub fn process_batch_files(&self, paths: &[PathBuf]) -> Vec<Result<Document, EngineError>> {
-        paths.par_iter().map(|path| self.process_pdf_file(path)).collect()
+        paths
+            .par_iter()
+            .map(|path| self.process_pdf_file(path))
+            .collect()
     }
 
     pub fn process_layout(&self, layout: &LayoutDocument) -> Result<Document, EngineError> {
@@ -201,20 +235,39 @@ impl Engine {
         file_stem: Option<&str>,
     ) -> Result<Document, EngineError> {
         let mut scratch = DecodeScratch::new();
-        let segments = self.segment(layout, &mut scratch, true)?;
+        let geometry = Geometry::new(layout);
+        let segments = self.segment(&geometry, &mut scratch, true)?;
         let header = self.header(&segments, file_stem, &mut scratch)?;
         let references = self.references(&segments, &mut scratch)?;
-        let mut document = Document { header, references, page_count: layout.pages.len(), ..Default::default() };
-        document.body = self.fulltext(&mut document, layout, &segments.indices(Zone::Body), &mut scratch, 0)?;
+        let mut document = Document {
+            header,
+            references,
+            extraction: layout.extraction_summary(),
+            ..Default::default()
+        };
+        document.body = self.fulltext(
+            &mut document,
+            &geometry,
+            &segments.indices(Zone::Body),
+            &mut scratch,
+            0,
+        )?;
         let formula_count = crate::fulltext::formula_count(&document.body);
-        document.annexes = self.fulltext(&mut document, layout, &segments.indices(Zone::Annex), &mut scratch, formula_count)?;
+        document.annexes = self.fulltext(
+            &mut document,
+            &geometry,
+            &segments.indices(Zone::Annex),
+            &mut scratch,
+            formula_count,
+        )?;
         document.footnotes = self.footnotes(&segments);
         if document.references.is_empty() && !document.footnotes.is_empty() {
             self.extract_footnote_references(&mut document, &mut scratch)?;
         }
         let acknowledgement = segments.indices(Zone::Acknowledgements);
         if !acknowledgement.is_empty() {
-            document.acknowledgements = Some(render(layout, &acknowledgement, self.lexicon(), false).text);
+            document.acknowledgements =
+                Some(render(layout, &acknowledgement, self.lexicon(), false).text);
         }
         crate::callouts::resolve(&mut document);
         Ok(document)
@@ -230,23 +283,46 @@ impl Engine {
         file_stem: Option<&str>,
     ) -> Result<Header, EngineError> {
         let mut scratch = DecodeScratch::new();
-        let segments = self.segment(layout, &mut scratch, false)?;
+        let segments = self.segment(&Geometry::new(layout), &mut scratch, false)?;
         self.header(&segments, file_stem, &mut scratch)
     }
 
-    pub fn process_references_layout(&self, layout: &LayoutDocument) -> Result<Vec<BibItem>, EngineError> {
+    pub fn process_references_layout(
+        &self,
+        layout: &LayoutDocument,
+    ) -> Result<Vec<BibItem>, EngineError> {
         let mut scratch = DecodeScratch::new();
-        let segments = self.segment(layout, &mut scratch, true)?;
+        let geometry = Geometry::new(layout);
+        let segments = self.segment(&geometry, &mut scratch, true)?;
         self.references(&segments, &mut scratch)
     }
 
     fn segment<'a>(
         &self,
-        layout: &'a LayoutDocument,
+        geometry: &Geometry<'a>,
         scratch: &mut DecodeScratch,
         scan_references: bool,
     ) -> Result<Segmented<'a>, EngineError> {
-        let input = extract_segmentation_input(layout, self.lexicon());
+        let layout = geometry.document();
+        if layout.pages.is_empty()
+            || layout
+                .pages
+                .iter()
+                .all(|page| page.extraction_status == ExtractionStatus::Failed)
+        {
+            let failure = layout.pages.first().and_then(|page| {
+                Some(nosco_pdf::PdfError::Page {
+                    page: page.number,
+                    message: page.error.clone()?,
+                })
+            });
+            return Err(failure
+                .unwrap_or_else(|| {
+                    nosco_pdf::PdfError::Parse("PDF contains no readable pages".into())
+                })
+                .into());
+        }
+        let input = extract_segmentation_input_with_geometry(geometry, self.lexicon());
         let labels = self.tag(ModelKind::Segmentation, &input.features, scratch)?;
         let mut zones = vec![Zone::Other; layout.lines.len()];
         let mut starts = vec![false; layout.lines.len()];
@@ -256,8 +332,11 @@ impl Engine {
         }
 
         let line_text = |i: usize| {
-            let indices: Vec<_> = layout.lines[i].token_range.clone()
-                .filter(|&j| layout.tokens.get(j).is_some_and(layout_visible)).collect();
+            let indices: Vec<_> = layout.lines[i]
+                .token_range
+                .clone()
+                .filter(|&j| layout.tokens.get(j).is_some_and(layout_visible))
+                .collect();
             render(layout, &indices, self.lexicon(), false).text
         };
 
@@ -325,10 +404,17 @@ impl Engine {
             }
             zones[heading] = Zone::Other;
         } else if scan_references
-            && !zones.iter().any(|&z| z == Zone::References)
+            && !zones.contains(&Zone::References)
             && zones.iter().filter(|&&z| z == Zone::Footnote).count() < 3
         {
-            recover_numbered_footnotes(layout, &mut zones, &mut starts, &furniture, &badge, &line_text);
+            recover_numbered_footnotes(
+                layout,
+                &mut zones,
+                &mut starts,
+                &furniture,
+                &badge,
+                &line_text,
+            );
         }
         Ok(Segmented {
             layout,
@@ -490,111 +576,37 @@ impl Engine {
             frontmatter
                 .candidates
                 .iter()
-                .filter_map(|number| layout.pages.iter().find(|page| page.number == *number))
+                .filter_map(|number| layout.page(*number))
         };
         let repair = |text| repair_metadata_text(text, self.lexicon());
-        let embedded = [layout.metadata.title.as_deref(), xmp(layout, "dc:title")];
-        let title_ok = |title: &String| {
-            plausible_title(title) && !repeated_title(title) && !unresolved_tracked_title(title)
-        };
-        let embedded_titles = || {
-            embedded
-                .into_iter()
-                .flatten()
-                .map(compact)
-                .map(repair)
-                .map(|title| clean_title(&title).to_owned())
-                .filter(|title| {
-                    usable_embedded_title(title)
-                        && !repeated_title(title)
-                        && file_stem.is_none_or(|stem| !stem.eq_ignore_ascii_case(title))
-                })
-        };
-        let page_title = |page| {
-            recover_title_from_page(layout, segments, page, self.lexicon())
-                .map(repair)
-                .filter(title_ok)
-        };
-        let title_candidates = || candidate_pages().filter_map(page_title);
-        if let Some(book) = &frontmatter.book_metadata {
-            let recovered = || {
-                layout
-                    .pages
-                    .iter()
-                    .filter(|page| page.number == book.half_title_page)
-                    .filter_map(page_title)
-                    .chain(
-                        candidate_pages()
-                            .filter(|page| page.number < book.copyright_page)
-                            .filter_map(page_title),
-                    )
-                    .find(|title| !frontmatter.is_book_series_title(title))
-            };
-            header.title = header
-                .title
-                .take()
-                .map(repair)
-                .filter(title_ok)
-                .filter(|title| !frontmatter.is_book_series_title(title))
-                .map(|title| {
-                    if let Some(lead) = recovered()
-                        && let Some(rest) = title
-                            .strip_prefix(&lead)
-                            .and_then(|rest| rest.strip_suffix(&lead))
-                        && !rest.trim().is_empty()
-                    {
-                        format!("{lead}: {}", rest.trim())
-                    } else {
-                        title
-                    }
-                })
-                .or_else(|| {
-                    let cover = repair(book.title.clone());
-                    if book.names.as_ref().is_some_and(|(_, editor)| *editor) {
-                        // The title was isolated from an explicit contributor block or
-                        // repeated on a separate title page with an editor credit.
-                        return Some(cover);
-                    }
-                    recovered()
-                        .or_else(|| embedded_titles().next())
-                        .or(Some(cover))
-                });
-            if let Some((names, editor)) = &book.names {
-                let people = self.parse_names(names, ModelKind::NameHeader, scratch)?;
-                if !people.is_empty() {
-                    header.authors.clear();
-                    author_positions.clear();
-                    if *editor {
-                        header.editors = people;
-                    } else if header.editors.is_empty() {
-                        header.authors = people;
-                    }
+        let links = evidence::frontmatter_links(layout, frontmatter);
+        select_header_evidence(
+            &mut header,
+            segments,
+            file_stem,
+            &links,
+            &raw.text,
+            self.lexicon(),
+        );
+        if let Some((names, editor)) = frontmatter
+            .book_metadata
+            .as_ref()
+            .and_then(|book| book.names.as_ref())
+        {
+            let people = self.parse_names(names, ModelKind::NameHeader, scratch)?;
+            if !people.is_empty() {
+                header.authors.clear();
+                author_positions.clear();
+                if *editor {
+                    header.editors = people;
+                } else if header.editors.is_empty() {
+                    header.authors = people;
                 }
             }
-        } else {
-            header.title = header
-                .title
-                .take()
-                .map(repair)
-                .map(|title| {
-                    if let Some(value) = embedded.into_iter().flatten().find(|value| {
-                        usable_embedded_title(value) && repairs_uppercase_spacing(&title, value)
-                    }) {
-                        repair(compact(value))
-                    } else {
-                        restore_tracked_title(title, |word| self.lexicon().in_dictionary(word))
-                    }
-                })
-                .filter(title_ok)
-                .or_else(|| title_candidates().next())
-                .or_else(|| embedded_titles().next());
         }
         if frontmatter.book_metadata.is_none()
-            && let Some((title, editor_line)) = frontmatter.edited_title_page()
+            && let Some((_, editor_line)) = frontmatter.edited_title_page()
         {
-            if header.title.is_none() {
-                header.title = Some(repair(title));
-            }
             let editor_keys = email_key(&editor_line);
             let mut index = 0;
             while index < header.authors.len() {
@@ -664,33 +676,6 @@ impl Engine {
                 }
             }
         }
-        let mut links = layout
-            .links
-            .iter()
-            .filter(|link| link.page <= 8 && !frontmatter.withdrawal_notices.contains(&link.page))
-            .cloned()
-            .collect::<Vec<_>>();
-        links.sort_by_key(|link| (Some(link.page) != frontmatter.primary(), link.page));
-        apply_identifiers(&mut header, layout, frontmatter, &links, &raw.text);
-        if let Some((number, title)) = frontmatter
-            .primary()
-            .and_then(|page| rfc_frontmatter(frontmatter.text(page)))
-        {
-            let title = repair(title);
-            if !title.is_empty() {
-                header.title = Some(title);
-            }
-            header.doi = Some(format!("10.17487/RFC{number}"));
-        }
-        if let Some(doi) = &header.doi
-            && let Some(title) = embedded_titles().find_map(|title| {
-                frontmatter
-                    .nist_report_pages(doi)
-                    .find_map(|page| nist_report_title(&title, page))
-            })
-        {
-            header.title = Some(title);
-        }
         if frontmatter.book_metadata.is_none() {
             self.parse_header_venue(segments, &mut header, venue_spans, scratch)?;
         }
@@ -729,16 +714,7 @@ impl Engine {
             let text = render(layout, &funding, self.lexicon(), false).text;
             append(&mut header.funding_note, &text);
         }
-        if let Some(book) = &frontmatter.book_metadata {
-            header.dates.clear();
-            header.publication_date = book
-                .date
-                .clone()
-                .or_else(|| embedded_date(layout, &["prism:publicationDate", "dc:date"]));
-        } else {
-            header.publication_date =
-                header_publication_date(&header, layout, frontmatter, date_candidates);
-        }
+        finish_publication_date(&mut header, layout, frontmatter, date_candidates);
         set_affiliation_keys(&mut header.affiliations);
         link_affiliations(&mut header.authors, &header.affiliations);
         link_affiliations(&mut header.editors, &header.affiliations);
@@ -804,7 +780,11 @@ impl Engine {
         Ok(())
     }
 
-    fn references(&self, segments: &Segmented<'_>, scratch: &mut DecodeScratch) -> Result<Vec<BibItem>, EngineError> {
+    fn references(
+        &self,
+        segments: &Segmented<'_>,
+        scratch: &mut DecodeScratch,
+    ) -> Result<Vec<BibItem>, EngineError> {
         let layout = segments.layout;
         let indices = segments.indices(Zone::References);
         let input = extract_reference_segmenter_input(layout, &indices, self.lexicon());
@@ -818,7 +798,11 @@ impl Engine {
                 continue;
             }
             let line = input.line_indices[row];
-            let indices: Vec<_> = layout.lines[line].token_range.clone().filter(|&i| layout_visible(&layout.tokens[i])).collect();
+            let indices: Vec<_> = layout.lines[line]
+                .token_range
+                .clone()
+                .filter(|&i| layout_visible(&layout.tokens[i]))
+                .collect();
             let text = render(layout, &indices, self.lexicon(), false).text;
             if layout.tokens[i].line_idx == line
                 && let Some(num) = parse_ref_label_num(&text)
@@ -848,8 +832,8 @@ impl Engine {
                         .filter_map(|(_, next)| *next)
                         .take(4)
                         .any(|next| next == num + 1);
-                    let valid = num > last_num
-                        && (last_num == 0 || num <= last_num + 5 || confirmed_run);
+                    let valid =
+                        num > last_num && (last_num == 0 || num <= last_num + 5 || confirmed_run);
                     if valid {
                         push_chunk(&mut chunks, &mut chunk);
                         last_num = num;
@@ -857,7 +841,9 @@ impl Engine {
                 }
                 chunk.text.extend_from_slice(line);
             }
-        } else if let Some(indented_chunks) = hanging_indent_chunks(layout, &indices, self.lexicon()) {
+        } else if let Some(indented_chunks) =
+            hanging_indent_chunks(layout, &indices, self.lexicon())
+        {
             chunks = indented_chunks;
         } else {
             for span in spans(&labels) {
@@ -883,10 +869,15 @@ impl Engine {
         }
         push_chunk(&mut chunks, &mut chunk);
         if chunks.is_empty() && !indices.is_empty() {
-            for line in indices.chunk_by(|&a, &b| layout.tokens[a].block_idx == layout.tokens[b].block_idx) {
+            for line in
+                indices.chunk_by(|&a, &b| layout.tokens[a].block_idx == layout.tokens[b].block_idx)
+            {
                 let text = render(layout, line, self.lexicon(), false).text;
                 if !REF_HEADING.is_match(text.trim()) {
-                    chunks.push(ReferenceChunk { text: line.to_vec(), ..Default::default() });
+                    chunks.push(ReferenceChunk {
+                        text: line.to_vec(),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -934,36 +925,52 @@ impl Engine {
         let push = |notes: &mut Vec<Footnote>, indices: &mut Vec<_>, page| {
             if !indices.is_empty() {
                 let text = render(layout, indices, self.lexicon(), false).text;
-                let (label, body) = FOOTNOTE_LABEL.captures(&text).map_or((None, text.as_str()), |c| {
-                    (c.get(1).map(|m| m.as_str().to_owned()), &text[c.get(0).unwrap().end()..])
-                });
+                let (label, body) =
+                    FOOTNOTE_LABEL
+                        .captures(&text)
+                        .map_or((None, text.as_str()), |c| {
+                            (
+                                c.get(1).map(|m| m.as_str().to_owned()),
+                                &text[c.get(0).unwrap().end()..],
+                            )
+                        });
                 if !body.trim().is_empty() {
-                    notes.push(Footnote { id: Some(format!("foot_{}", notes.len())), label, text: body.to_owned(), page });
+                    notes.push(Footnote {
+                        id: Some(format!("foot_{}", notes.len())),
+                        label,
+                        text: body.to_owned(),
+                        page,
+                    });
                 }
                 indices.clear();
             }
         };
         for (i, line) in layout.lines.iter().enumerate() {
-            let active = segments.zones[i] == Zone::Footnote
-                && !segments.furniture[i]
-                && !segments.badge[i];
+            let active =
+                segments.zones[i] == Zone::Footnote && !segments.furniture[i] && !segments.badge[i];
             if !active {
                 push(&mut notes, &mut indices, previous_page);
                 continue;
             }
             let page_changed = previous_page.is_some() && previous_page != Some(line.page);
-            if segments.starts[i] || (page_changed && !indices.is_empty() && {
-                let line_indices: Vec<_> = line
-                    .token_range
-                    .clone()
-                    .filter(|&j| layout.tokens.get(j).is_some_and(layout_visible))
-                    .collect();
-                let line_str = render(layout, &line_indices, self.lexicon(), false).text;
-                FOOTNOTE_LABEL.is_match(&line_str)
-            }) {
+            if segments.starts[i]
+                || (page_changed && !indices.is_empty() && {
+                    let line_indices: Vec<_> = line
+                        .token_range
+                        .clone()
+                        .filter(|&j| layout.tokens.get(j).is_some_and(layout_visible))
+                        .collect();
+                    let line_str = render(layout, &line_indices, self.lexicon(), false).text;
+                    FOOTNOTE_LABEL.is_match(&line_str)
+                })
+            {
                 push(&mut notes, &mut indices, previous_page);
             }
-            indices.extend(line.token_range.clone().filter(|&j| layout.tokens.get(j).is_some_and(layout_visible)));
+            indices.extend(
+                line.token_range
+                    .clone()
+                    .filter(|&j| layout.tokens.get(j).is_some_and(layout_visible)),
+            );
             if previous_page.is_none() || segments.starts[i] {
                 previous_page = Some(line.page);
             }
@@ -995,7 +1002,11 @@ impl Engine {
         let mut previous_primary: Option<BibItem> = None;
 
         for note in std::mem::take(&mut document.footnotes) {
-            let Some(label) = note.label.as_deref().filter(|l| l.chars().all(|c| c.is_ascii_digit())) else {
+            let Some(label) = note
+                .label
+                .as_deref()
+                .filter(|l| l.chars().all(|c| c.is_ascii_digit()))
+            else {
                 remaining_footnotes.push(note);
                 continue;
             };
@@ -1089,8 +1100,11 @@ fn hanging_indent_chunks(
     lexicon: &nosco_lexicon::Lexicon,
 ) -> Option<Vec<ReferenceChunk>> {
     // Group reference tokens into visual lines, preserving page & x-coordinate.
-    let mut page_lines: Vec<(usize, Vec<(f64, Vec<usize>)>)> = Vec::new();
-    for line_tokens in indices.chunk_by(|&a, &b| layout.tokens[a].line_idx == layout.tokens[b].line_idx) {
+    type VisualLine<'a> = (f64, &'a [usize]);
+    let mut page_lines: Vec<(usize, Vec<VisualLine<'_>>)> = Vec::new();
+    for line_tokens in
+        indices.chunk_by(|&a, &b| layout.tokens[a].line_idx == layout.tokens[b].line_idx)
+    {
         let line_idx = layout.tokens[line_tokens[0]].line_idx;
         let line = &layout.lines[line_idx];
         let text = render(layout, line_tokens, lexicon, false).text;
@@ -1101,7 +1115,7 @@ fn hanging_indent_chunks(
         if page_lines.last().is_none_or(|(p, _)| *p != line.page) {
             page_lines.push((line.page, Vec::new()));
         }
-        page_lines.last_mut().unwrap().1.push((x, line_tokens.to_vec()));
+        page_lines.last_mut().unwrap().1.push((x, line_tokens));
     }
 
     let total_lines: usize = page_lines.iter().map(|(_, lines)| lines.len()).sum();
@@ -1118,7 +1132,10 @@ fn hanging_indent_chunks(
         xs.sort_by(|a, b| a.total_cmp(b));
         let base_x = xs[xs.len() / 10];
         // Require a single-column-like layout on each page (indented lines cluster within ~40pt of base_x).
-        let max_indent = xs.iter().copied().fold(0.0f64, |acc, x| acc.max(x - base_x));
+        let max_indent = xs
+            .iter()
+            .copied()
+            .fold(0.0f64, |acc, x| acc.max(x - base_x));
         if max_indent > 60.0 {
             return None;
         }
@@ -1186,7 +1203,7 @@ fn recover_numbered_footnotes(
         if furniture[i] || badge[i] || zones[i] != Zone::Body {
             continue;
         }
-        let Some(page) = layout.pages.get(line.page.saturating_sub(1)) else {
+        let Some(page) = layout.page(line.page) else {
             continue;
         };
         if line.bbox.y > page.height * 0.55 {
@@ -1390,7 +1407,10 @@ fn detect_furniture_and_badges(
         if key.len() >= 8 && key.len() <= 180 {
             key_pages.entry(key.clone()).or_default().insert(line.page);
             if in_margin {
-                margin_key_pages.entry(key.clone()).or_default().insert(line.page);
+                margin_key_pages
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(line.page);
             }
         }
         line_keys.push((key, in_margin));
@@ -1751,10 +1771,7 @@ fn recover_title_from_page(
             candidates.push((i, size, title.to_owned()));
         }
     }
-    let max_size = candidates
-        .iter()
-        .map(|(_, s, _)| *s)
-        .fold(0.0f64, f64::max);
+    let max_size = candidates.iter().map(|(_, s, _)| *s).fold(0.0f64, f64::max);
     if max_size < dominant * 1.15 {
         return None;
     }
@@ -1786,7 +1803,7 @@ fn page_text_for_identifiers(
     page_number: usize,
     lexicon: &nosco_lexicon::Lexicon,
 ) -> String {
-    let Some(page) = layout.pages.iter().find(|page| page.number == page_number) else {
+    let Some(page) = layout.page(page_number) else {
         return String::new();
     };
     let indices: Vec<_> = page
@@ -1859,7 +1876,11 @@ fn dedup_authors(authors: &mut Vec<Person>) {
                 if prev_last != cand_last {
                     return false;
                 }
-                let prev_first = prev.first_name.as_deref().map(email_key).unwrap_or_default();
+                let prev_first = prev
+                    .first_name
+                    .as_deref()
+                    .map(email_key)
+                    .unwrap_or_default();
                 let prev_initial = prev_first.chars().next();
                 match (prev_initial, cand_initial) {
                     (Some(a), Some(b)) => a == b,
@@ -1967,7 +1988,11 @@ fn author_boxes(
     positions
 }
 
-fn render_author_tokens(layout: &LayoutDocument, selected: &[usize], lexicon: &nosco_lexicon::Lexicon) -> String {
+fn render_author_tokens(
+    layout: &LayoutDocument,
+    selected: &[usize],
+    lexicon: &nosco_lexicon::Lexicon,
+) -> String {
     let filtered: Vec<usize> = selected
         .iter()
         .copied()
@@ -1995,7 +2020,11 @@ fn render_author_tokens(layout: &LayoutDocument, selected: &[usize], lexicon: &n
             names.push_str(&rendered.text[end..range.start]);
             names.push(' ');
             for ch in rendered.text[range.clone()].chars() {
-                names.push(ch.to_digit(10).and_then(|n| "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().nth(n as usize)).unwrap_or(ch));
+                names.push(
+                    ch.to_digit(10)
+                        .and_then(|n| "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().nth(n as usize))
+                        .unwrap_or(ch),
+                );
             }
             names.push(' ');
             end = range.end;
@@ -2036,11 +2065,21 @@ fn is_numbered_bibliography(nums: &[u32]) -> bool {
 }
 
 fn link_affiliations(authors: &mut [Person], affiliations: &[Affiliation]) {
-    let affiliations: Vec<_> = affiliations.iter().filter_map(|aff| {
-        Some((aff.key.as_ref()?, markers(aff.marker.as_deref().unwrap_or_default())))
-    }).collect();
+    let affiliations: Vec<_> = affiliations
+        .iter()
+        .filter_map(|aff| {
+            Some((
+                aff.key.as_ref()?,
+                markers(aff.marker.as_deref().unwrap_or_default()),
+            ))
+        })
+        .collect();
     for author in authors {
-        let markers: Vec<_> = author.affiliation_markers.iter().flat_map(|m| markers(m)).collect();
+        let markers: Vec<_> = author
+            .affiliation_markers
+            .iter()
+            .flat_map(|m| markers(m))
+            .collect();
         for (key, aff_markers) in &affiliations {
             if (affiliations.len() == 1 && markers.is_empty())
                 || markers.iter().any(|m| aff_markers.contains(m))
@@ -2052,7 +2091,10 @@ fn link_affiliations(authors: &mut [Person], affiliations: &[Affiliation]) {
 }
 
 fn email_key(name: &str) -> String {
-    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn link_emails(authors: &mut [Person], emails: &[String]) {
@@ -2060,17 +2102,22 @@ fn link_emails(authors: &mut [Person], emails: &[String]) {
     for email in emails {
         let local = email.split_once('@').map_or("", |(local, _)| local);
         let local = email_key(local.split('+').next().unwrap_or_default());
-        let mut candidates: Vec<_> = authors.iter_mut().filter_map(|author| {
-            let last = email_key(author.last_name.as_deref()?);
-            let first = email_key(author.first_name.as_deref().unwrap_or_default());
-            if author.email.is_some() || last.is_empty() || !local.contains(&last) {
-                return None;
-            }
-            let score = 1 + usize::from(first.chars().next().is_some_and(|initial| {
-                local.starts_with(&format!("{initial}{last}")) || local.ends_with(&format!("{last}{initial}"))
-            })) + usize::from(!first.is_empty() && local.contains(&first));
-            Some((author, score))
-        }).collect();
+        let mut candidates: Vec<_> = authors
+            .iter_mut()
+            .filter_map(|author| {
+                let last = email_key(author.last_name.as_deref()?);
+                let first = email_key(author.first_name.as_deref().unwrap_or_default());
+                if author.email.is_some() || last.is_empty() || !local.contains(&last) {
+                    return None;
+                }
+                let score =
+                    1 + usize::from(first.chars().next().is_some_and(|initial| {
+                        local.starts_with(&format!("{initial}{last}"))
+                            || local.ends_with(&format!("{last}{initial}"))
+                    })) + usize::from(!first.is_empty() && local.contains(&first));
+                Some((author, score))
+            })
+            .collect();
         candidates.sort_unstable_by_key(|(_, score)| std::cmp::Reverse(*score));
         let best_wins = match candidates.as_slice() {
             [_] => true,
@@ -2083,7 +2130,10 @@ fn link_emails(authors: &mut [Person], emails: &[String]) {
             unmatched.push(email);
         }
     }
-    let available: Vec<_> = authors.iter_mut().filter(|author| author.email.is_none()).collect();
+    let available: Vec<_> = authors
+        .iter_mut()
+        .filter(|author| author.email.is_none())
+        .collect();
     if available.len() == unmatched.len() {
         for (author, email) in available.into_iter().zip(unmatched) {
             author.email = Some(email.clone());
@@ -2124,6 +2174,8 @@ mod tests {
             }
             layout.pages.push(PageInfo {
                 number: page,
+                extraction_status: ExtractionStatus::Complete,
+                error: None,
                 width: 400.,
                 height: 600.,
                 main_area: bbox,
@@ -2133,6 +2185,75 @@ mod tests {
             });
         }
         layout
+    }
+
+    #[test]
+    fn inspection_reports_ranked_identifiers_and_text_on_physical_pages() {
+        use nosco_models::{IdentifierKind, IdentifierOrigin};
+
+        let mut layout = page_layout(&[
+            &[
+                "Author(s): Example",
+                "Source: Example Journal",
+                "Stable URL: https://jstor.org/stable/1234",
+                "PMID: 34567",
+            ],
+            &[
+                "A title in the sampled text",
+                "DOI: 10.1234/visible1",
+                "Published: 2020",
+            ],
+        ]);
+        layout.physical_page_count = 12;
+        layout.metadata.title = Some("article".into());
+        layout
+            .metadata
+            .xmp
+            .insert("dc:title".into(), vec!["The embedded article title".into()]);
+        layout
+            .metadata
+            .xmp
+            .insert("prism:doi".into(), vec!["10.1234/embedded1".into()]);
+        layout.metadata.page_labels = Some((1..=12).map(|page| format!("A{page}")).collect());
+        for page in &layout.pages {
+            layout.blocks.push(nosco_pdf::LayoutBlock {
+                page: page.number,
+                bbox: page.main_area,
+                token_range: page.token_range.clone(),
+                line_range: page.line_range.clone(),
+                block_idx: layout.blocks.len(),
+            });
+        }
+        let result = inspect_layout(&layout, Some("article"));
+        assert_eq!(result.extraction.physical_page_count, 12);
+        assert_eq!(result.extraction.sampled_pages, 2);
+        assert_eq!(result.extraction.page_labels.unwrap().len(), 12);
+        assert_eq!(result.sampled_paragraphs[1].page, 2);
+        assert!(
+            result.sampled_paragraphs[1]
+                .text
+                .contains("A title in the sampled text")
+        );
+        assert!(result.sampled_text_chars > 0);
+        assert_eq!(
+            result.header.title.as_deref(),
+            Some("The embedded article title")
+        );
+        assert_eq!(result.header.doi.as_deref(), Some("10.1234/embedded1"));
+        assert_eq!(result.header.publication_date.unwrap().year, Some(2020));
+        assert_eq!(
+            result.identifier_candidates[0].origin,
+            IdentifierOrigin::Xmp
+        );
+        assert!(
+            result
+                .identifier_candidates
+                .iter()
+                .any(|id| id.kind == IdentifierKind::Pmid
+                    && id.value == "34567"
+                    && id.origin == IdentifierOrigin::Cover
+                    && id.page == Some(1))
+        );
     }
 
     #[test]

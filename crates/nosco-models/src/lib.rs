@@ -1,8 +1,10 @@
 //! Scholarly document models and serializers for JSON and GROBID-style TEI P5.
 
+mod contracts;
 mod model;
 mod tei;
 
+pub use contracts::*;
 pub use model::*;
 pub use tei::{
     TeiOptions, citation_to_tei_xml, header_to_tei_xml, references_to_tei_xml, to_tei_xml,

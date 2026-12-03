@@ -156,6 +156,20 @@ pub(crate) fn extract(
             .ok()
             .filter(|text| !text.trim().is_empty())
     };
+    let catalog = doc.catalog().ok();
+    let (xmp, xmp_diagnostics) = match catalog.and_then(|catalog| catalog.get(b"Metadata").ok()) {
+        Some(object) => match resolve(doc, object).and_then(|object| object.as_stream().ok()) {
+            Some(stream) => match stream_bytes(doc, stream) {
+                Ok(xml) => crate::metadata::parse_xmp(&xml),
+                Err(error) => (Default::default(), vec![error.to_string()]),
+            },
+            None => (
+                Default::default(),
+                vec!["PDF catalog Metadata is not a readable stream".into()],
+            ),
+        },
+        None => Default::default(),
+    };
     let mut output = LayoutDocument {
         metadata: PdfMetadata {
             title: field(b"Title"),
@@ -172,11 +186,11 @@ pub(crate) fn extract(
             arxiv: field(b"arXiv"),
             creation_date: field(b"CreationDate"),
             modified_date: field(b"ModDate"),
-            xmp: entry(doc, &doc.trailer, b"Root")
-                .and_then(|root| entry(doc, root.as_dict().ok()?, b"Metadata"))
-                .and_then(|metadata| stream_bytes(doc, metadata.as_stream().ok()?).ok())
-                .map(|xml| crate::metadata::parse_xmp(&xml))
-                .unwrap_or_default(),
+            pmid: field(b"PMID"),
+            pmcid: field(b"PMCID"),
+            page_labels: None,
+            xmp,
+            xmp_diagnostics,
         },
         ..LayoutDocument::default()
     };
@@ -190,9 +204,9 @@ pub(crate) fn extract(
         remaining: CONTENT_LIMIT,
     };
     let mut page_numbers: HashMap<ObjectId, usize> = HashMap::new();
-    let mut first_error = None;
-    for (page, id) in doc
-        .page_iter()
+    let mut pages = doc.page_iter();
+    for (page, id) in pages
+        .by_ref()
         .take(options.max_pages.unwrap_or(usize::MAX))
         .enumerate()
     {
@@ -200,10 +214,24 @@ pub(crate) fn extract(
         page_numbers.insert(id, page);
         let error = |message| PdfError::Page { page, message };
         let links_start = output.links.len();
+        let mut info = PageInfo {
+            number: page,
+            extraction_status: nosco_models::ExtractionStatus::Complete,
+            error: None,
+            width: 0.0,
+            height: 0.0,
+            main_area: BoundingBox::new(page, 0.0, 0.0, 0.0, 0.0),
+            block_range: output.blocks.len()..output.blocks.len(),
+            line_range: output.lines.len()..output.lines.len(),
+            token_range: output.tokens.len()..output.tokens.len(),
+        };
         let result = (|| -> Result<(), PdfError> {
             let node = doc
                 .get_dictionary(id)
                 .map_err(|cause| error(cause.to_string()))?;
+            if node.get_type().ok() != Some(b"Page") {
+                return Err(error("invalid page dictionary type".into()));
+            }
             let rectangle = |key: &[u8]| {
                 let array = inherited(doc, node, key)?.as_array().ok()?;
                 let [x0, y0, x1, y1] = numbers(array)?;
@@ -242,16 +270,21 @@ pub(crate) fn extract(
                 (crop.width * unit, crop.height * unit)
             };
             let page_box = BoundingBox::new(page, 0.0, 0.0, width, height);
+            info.width = width;
+            info.height = height;
+            info.main_area = page_box;
             extract_page_links(doc, node, page, transform, &mut output.links);
             let resources = inherited(doc, node, b"Resources").and_then(|obj| obj.as_dict().ok());
             interpreter.remaining = CONTENT_LIMIT;
-            if let Some(contents) = entry(doc, node, b"Contents") {
+            if let Ok(contents) = node.get(b"Contents") {
+                let contents = resolve(doc, contents)
+                    .ok_or_else(|| error("unresolved page contents".into()))?;
                 let data: Cow<'_, [u8]> = if let Ok(array) = contents.as_array() {
                     let mut data = Vec::new();
-                    for stream in array
-                        .iter()
-                        .filter_map(|obj| resolve(doc, obj)?.as_stream().ok())
-                    {
+                    for object in array {
+                        let stream = resolve(doc, object)
+                            .and_then(|object| object.as_stream().ok())
+                            .ok_or_else(|| error("invalid page content stream".into()))?;
                         let bytes =
                             stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?;
                         if bytes.len() >= CONTENT_LIMIT.saturating_sub(data.len()) {
@@ -263,8 +296,10 @@ pub(crate) fn extract(
                     Cow::Owned(data)
                 } else if let Ok(stream) = contents.as_stream() {
                     stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?
-                } else {
+                } else if matches!(contents, Object::Null) {
                     Cow::Borrowed(&[])
+                } else {
+                    return Err(error("invalid page contents".into()));
                 };
                 interpreter
                     .run(
@@ -278,10 +313,9 @@ pub(crate) fn extract(
                     )
                     .map_err(error)?;
             }
-            let orcid_boxes: Vec<BoundingBox> = output
-                .links
+            let orcid_boxes: Vec<BoundingBox> = output.links[links_start..]
                 .iter()
-                .filter(|l| l.page == page && l.uri.to_ascii_lowercase().contains("orcid.org/"))
+                .filter(|l| l.uri.to_ascii_lowercase().contains("orcid.org/"))
                 .map(|l| l.bbox)
                 .collect();
             if !orcid_boxes.is_empty() {
@@ -300,15 +334,6 @@ pub(crate) fn extract(
                     })
                 });
             }
-            let mut info = PageInfo {
-                number: page,
-                width,
-                height,
-                main_area: page_box,
-                block_range: output.blocks.len()..output.blocks.len(),
-                line_range: output.lines.len()..output.lines.len(),
-                token_range: output.tokens.len()..output.tokens.len(),
-            };
             layout::append_page(
                 &mut output,
                 &mut info,
@@ -317,27 +342,136 @@ pub(crate) fn extract(
                 &interpreter.graphics,
             );
             output.graphics.append(&mut interpreter.graphics);
-            output.pages.push(info);
             Ok(())
         })();
         if let Err(error) = result {
-            eprintln!("Skipping PDF page: {error}");
-            first_error.get_or_insert(error);
+            info.extraction_status = nosco_models::ExtractionStatus::Failed;
+            info.error = Some(match error {
+                PdfError::Page { message, .. } => message,
+                other => other.to_string(),
+            });
             interpreter.glyphs.clear();
             interpreter.graphics.clear();
             interpreter.active_forms.clear();
             output.links.truncate(links_start);
         }
+        output.pages.push(info);
     }
-    if output.pages.is_empty()
-        && let Some(error) = first_error
-    {
-        return Err(error);
-    }
+    output.physical_page_count = output.pages.len() + pages.count();
+    output.metadata.page_labels =
+        catalog.and_then(|catalog| extract_page_labels(doc, catalog, output.physical_page_count));
     if options.max_pages.is_none() {
         extract_outlines(doc, &page_numbers, &mut output.outlines);
     }
     Ok(output)
+}
+
+fn extract_page_labels(
+    doc: &Document,
+    catalog: &Dictionary,
+    page_count: usize,
+) -> Option<Vec<String>> {
+    fn collect<'a>(
+        doc: &'a Document,
+        node: &'a Dictionary,
+        rules: &mut std::collections::BTreeMap<usize, &'a Dictionary>,
+        depth: usize,
+        visited: &mut std::collections::HashSet<ObjectId>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        if let Some(nums) = entry(doc, node, b"Nums").and_then(|value| value.as_array().ok()) {
+            for pair in nums.as_chunks::<2>().0 {
+                if let Some(index) = pair[0]
+                    .as_i64()
+                    .ok()
+                    .and_then(|index| usize::try_from(index).ok())
+                    && let Some(rule) =
+                        resolve(doc, &pair[1]).and_then(|value| value.as_dict().ok())
+                {
+                    rules.insert(index, rule);
+                }
+            }
+        }
+        if let Some(kids) = entry(doc, node, b"Kids").and_then(|value| value.as_array().ok()) {
+            for kid in kids {
+                if kid.as_reference().is_ok_and(|id| !visited.insert(id)) {
+                    continue;
+                }
+                if let Some(node) = resolve(doc, kid).and_then(|value| value.as_dict().ok()) {
+                    collect(doc, node, rules, depth - 1, visited);
+                }
+            }
+        }
+    }
+
+    let tree = entry(doc, catalog, b"PageLabels")?.as_dict().ok()?;
+    let mut rules = std::collections::BTreeMap::new();
+    collect(doc, tree, &mut rules, 32, &mut Default::default());
+    let mut rules = rules.into_iter().peekable();
+    let mut label = None;
+    Some(
+        (0..page_count)
+            .map(|index| {
+                if rules.peek().is_some_and(|(start, _)| *start == index)
+                    && let Some((start, rule)) = rules.next()
+                {
+                    let prefix = entry(doc, rule, b"P")
+                        .and_then(|value| lopdf::decode_text_string(value).ok())
+                        .unwrap_or_default();
+                    let style = entry(doc, rule, b"S").and_then(|value| value.as_name().ok());
+                    let first = entry(doc, rule, b"St")
+                        .and_then(|value| value.as_i64().ok())
+                        .and_then(|value| u32::try_from(value).ok())
+                        .filter(|&value| value > 0)
+                        .unwrap_or(1);
+                    label = Some((start, prefix, style, first));
+                }
+                let Some((start, prefix, style, first)) = &label else {
+                    return (index + 1).to_string();
+                };
+                let number = first.saturating_add(u32::try_from(index - start).unwrap_or(u32::MAX));
+                let suffix = match style {
+                    Some(b"r" | b"R") if number <= 3999 => {
+                        let mut number = number;
+                        let mut roman = String::new();
+                        for (value, letter) in [
+                            (1000, "M"),
+                            (900, "CM"),
+                            (500, "D"),
+                            (400, "CD"),
+                            (100, "C"),
+                            (90, "XC"),
+                            (50, "L"),
+                            (40, "XL"),
+                            (10, "X"),
+                            (9, "IX"),
+                            (5, "V"),
+                            (4, "IV"),
+                            (1, "I"),
+                        ] {
+                            roman.push_str(&letter.repeat((number / value) as usize));
+                            number %= value;
+                        }
+                        if *style == Some(b"r") {
+                            roman.make_ascii_lowercase();
+                        }
+                        roman
+                    }
+                    Some(b"a" | b"A") if number <= 26 * 1024 => {
+                        let base = if *style == Some(b"a") { b'a' } else { b'A' };
+                        char::from(base + ((number - 1) % 26) as u8)
+                            .to_string()
+                            .repeat(number.div_ceil(26) as usize)
+                    }
+                    None => String::new(),
+                    _ => number.to_string(),
+                };
+                format!("{prefix}{suffix}")
+            })
+            .collect(),
+    )
 }
 
 fn extract_page_links(
