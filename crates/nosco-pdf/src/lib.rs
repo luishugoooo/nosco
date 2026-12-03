@@ -11,6 +11,7 @@ mod truetype;
 
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
+use nosco_models::{ExtractionStatus, ExtractionSummary, PageFailure};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -28,7 +29,7 @@ pub enum PdfError {
 }
 
 /// A rectangle in page points with a top-left origin and a 1-based page number.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BoundingBox {
     pub page: usize,
     pub x: f64,
@@ -180,12 +181,20 @@ pub struct PdfMetadata {
     pub arxiv: Option<String>,
     pub creation_date: Option<String>,
     pub modified_date: Option<String>,
+    pub pmid: Option<String>,
+    pub pmcid: Option<String>,
+    pub page_labels: Option<Vec<String>>,
+    pub xmp_diagnostics: Vec<String>,
     pub xmp: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PageInfo {
     pub number: usize,
+    #[serde(default)]
+    pub extraction_status: ExtractionStatus,
+    #[serde(default)]
+    pub error: Option<String>,
     pub width: f64,
     pub height: f64,
     pub main_area: BoundingBox,
@@ -197,6 +206,8 @@ pub struct PageInfo {
 /// Page numbers are 1-based. Ranges and indices refer to zero-based document vectors.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LayoutDocument {
+    #[serde(default)]
+    pub physical_page_count: usize,
     pub pages: Vec<PageInfo>,
     pub blocks: Vec<LayoutBlock>,
     pub lines: Vec<LayoutLine>,
@@ -210,6 +221,43 @@ pub struct LayoutDocument {
 }
 
 impl LayoutDocument {
+    pub fn page(&self, number: usize) -> Option<&PageInfo> {
+        self.pages
+            .binary_search_by_key(&number, |page| page.number)
+            .ok()
+            .map(|index| &self.pages[index])
+    }
+
+    pub fn extraction_summary(&self) -> ExtractionSummary {
+        let failed_pages: Vec<_> = self
+            .pages
+            .iter()
+            .filter_map(|page| {
+                Some(PageFailure {
+                    page: page.number,
+                    message: page.error.clone()?,
+                })
+            })
+            .collect();
+        let extraction_status = if self.pages.is_empty() || failed_pages.len() == self.pages.len() {
+            ExtractionStatus::Failed
+        } else if failed_pages.is_empty() {
+            ExtractionStatus::Complete
+        } else {
+            ExtractionStatus::Partial
+        };
+        ExtractionSummary {
+            physical_page_count: self
+                .physical_page_count
+                .max(self.pages.last().map_or(0, |page| page.number)),
+            sampled_pages: self.pages.len(),
+            failed_pages,
+            extraction_status,
+            page_labels: self.metadata.page_labels.clone(),
+            xmp_diagnostics: self.metadata.xmp_diagnostics.clone(),
+        }
+    }
+
     pub fn block_tokens(&self, block_idx: usize) -> &[LayoutToken] {
         self.blocks
             .get(block_idx)

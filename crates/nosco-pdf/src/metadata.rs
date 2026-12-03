@@ -1,9 +1,18 @@
 use std::collections::BTreeMap;
 
-use quick_xml::{Reader, events::Event};
+use quick_xml::{
+    NsReader, XmlVersion,
+    events::Event,
+    name::{LocalName, ResolveResult},
+};
 
 const FIELDS: &[&str] = &[
     "prism:doi",
+    "prism:pmid",
+    "prism:pmcid",
+    "pdfx:PMID",
+    "pdfx:PMCID",
+    "pdfx:arXiv",
     "pdfx:doi",
     "crossmark:DOI",
     "dc:identifier",
@@ -25,80 +34,138 @@ const FIELDS: &[&str] = &[
     "prism:publicationDate",
 ];
 
-pub(crate) fn parse_xmp(xml: &[u8]) -> BTreeMap<String, Vec<String>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut fields = BTreeMap::<String, Vec<String>>::new();
-    let mut stack = Vec::new();
-    let mut text = String::new();
-    let mut save = |key: &str, value: &str| {
-        let value = value.trim();
-        if !value.is_empty() {
-            fields
-                .entry(key.to_owned())
-                .or_default()
-                .push(value.to_owned());
-        }
-    };
-    while let Ok(event) = reader.read_event() {
+type Fields = BTreeMap<String, Vec<String>>;
+
+pub(crate) fn parse_xmp(xml: &[u8]) -> (Fields, Vec<String>) {
+    const XML: XmlVersion = XmlVersion::Implicit1_0;
+    let mut reader = NsReader::from_reader(xml);
+    let mut fields = Fields::new();
+    let mut diagnostics = Vec::new();
+    let mut stack: Vec<Option<(&str, String)>> = Vec::new();
+    loop {
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            Err(error) => {
+                diagnostics.push(format!(
+                    "XMP XML at byte {}: {error}",
+                    reader.error_position()
+                ));
+                break;
+            }
+        };
         match event {
             Event::Start(ref element) | Event::Empty(ref element) => {
-                for attr in element.attributes().flatten() {
-                    if let Some(key) = field(attr.key.as_ref())
-                        && let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    {
-                        save(key, &value);
+                let (ns, local) = reader.resolver().resolve_element(element.name());
+                let key = field(&ns, local).or_else(|| {
+                    (namespace(&ns) == Some("rdf") && local.as_ref() == "li")
+                        .then(|| stack.iter().rev().flatten().next().map(|(key, _)| *key))
+                        .flatten()
+                });
+                if let ResolveResult::Unknown(prefix) = ns {
+                    diagnostics.push(format!("XMP undeclared prefix: {}", prefix));
+                }
+                for attribute in element.attributes() {
+                    let result = (|| -> Result<(), quick_xml::Error> {
+                        let attribute = attribute?;
+                        let (ns, local) = reader.resolver().resolve_attribute(attribute.key);
+                        if let ResolveResult::Unknown(prefix) = &ns {
+                            diagnostics
+                                .push(format!("XMP undeclared attribute prefix: {}", prefix));
+                        }
+                        if let Some(key) = field(&ns, local) {
+                            save(&mut fields, key, &attribute.normalized_value(XML)?);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        diagnostics.push(format!("XMP attribute: {error}"));
                     }
                 }
                 if matches!(event, Event::Start(_)) {
-                    let name = element.name();
-                    if field(name.as_ref()).is_some() || name.as_ref() == "rdf:li" {
-                        text.clear();
+                    stack.push(key.map(|key| (key, String::new())));
+                }
+            }
+            Event::End(_) => {
+                if let Some(Some((key, text))) = stack.pop() {
+                    save(&mut fields, key, &text);
+                }
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if let Some((_, text)) = stack.iter_mut().rev().flatten().next() {
+                    match event {
+                        Event::Text(value) => text.push_str(&value.xml_content(XML)),
+                        Event::CData(value) => text.push_str(&value.xml_content(XML)),
+                        Event::GeneralRef(value) => match value.resolve_char_ref() {
+                            Ok(Some(ch)) => text.push(ch),
+                            _ => {
+                                match quick_xml::escape::resolve_xml_entity(&value.xml_content(XML))
+                                {
+                                    Some(value) => text.push_str(value),
+                                    None => diagnostics.push(format!(
+                                        "XMP invalid entity: {}",
+                                        value.xml_content(XML)
+                                    )),
+                                }
+                            }
+                        },
+                        _ => unreachable!(),
                     }
-                    stack.push(field(name.as_ref()));
                 }
             }
-            Event::Text(value) if stack.iter().any(Option::is_some) => {
-                text.push_str(&value.xml_content(quick_xml::XmlVersion::Implicit1_0));
-            }
-            Event::CData(value) if stack.iter().any(Option::is_some) => {
-                text.push_str(&value.xml_content(quick_xml::XmlVersion::Implicit1_0));
-            }
-            Event::GeneralRef(value) if stack.iter().any(Option::is_some) => {
-                if let Ok(Some(ch)) = value.resolve_char_ref() {
-                    text.push(ch);
-                } else if let Some(value) = quick_xml::escape::resolve_xml_entity(
-                    &value.xml_content(quick_xml::XmlVersion::Implicit1_0),
-                ) {
-                    text.push_str(value);
+            Event::Eof => {
+                if !stack.is_empty() {
+                    diagnostics.push("XMP XML ended with unclosed elements".to_owned());
                 }
+                break;
             }
-            Event::End(element) => {
-                if let Some(Some(key)) = stack.pop() {
-                    save(key, &text);
-                    text.clear();
-                } else if element.name().as_ref() == "rdf:li" {
-                    if let Some(key) = stack.iter().rev().flatten().next() {
-                        save(key, &text);
-                    }
-                    text.clear();
-                }
-            }
-            Event::Eof => break,
             _ => {}
         }
     }
-    fields
+    diagnostics.dedup();
+    (fields, diagnostics)
 }
 
-fn field(name: &str) -> Option<&'static str> {
-    FIELDS.iter().copied().find(|key| *key == name)
+fn save(fields: &mut Fields, key: &str, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() {
+        fields
+            .entry(key.to_owned())
+            .or_default()
+            .push(value.to_owned());
+    }
+}
+
+fn namespace(ns: &ResolveResult<'_>) -> Option<&'static str> {
+    let ResolveResult::Bound(ns) = ns else {
+        return None;
+    };
+    match ns.as_ref() {
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#" => Some("rdf"),
+        "http://purl.org/dc/elements/1.1/" => Some("dc"),
+        "http://ns.adobe.com/xap/1.0/" => Some("xmp"),
+        "http://ns.adobe.com/pdfx/1.3/" => Some("pdfx"),
+        "http://crossref.org/crossmark/1.0/" | "http://crossref.org/crossmark/1.0" => {
+            Some("crossmark")
+        }
+        uri if uri.starts_with("http://prismstandard.org/namespaces/basic/") => Some("prism"),
+        _ => None,
+    }
+}
+
+fn field(ns: &ResolveResult<'_>, local: LocalName<'_>) -> Option<&'static str> {
+    let prefix = namespace(ns)?;
+    FIELDS.iter().copied().find(|key| {
+        key.split_once(':')
+            .is_some_and(|(ns, name)| ns == prefix && name == local.as_ref())
+    })
 }
 
 #[test]
-fn reads_xmp_attributes_entities_and_ordered_creators() {
-    let fields = parse_xmp(br#"<rdf:Description prism:doi="10.1000/a1"><dc:title><rdf:Alt><rdf:li>A &amp; B</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>First Author</rdf:li><rdf:li>Second Author</rdf:li></rdf:Seq></dc:creator><prism:number>7</prism:number></rdf:Description>"#);
+fn reads_xmp_by_namespace_and_reports_truncation() {
+    let (fields, diagnostics) = parse_xmp(br#"<r:Description xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:p="http://prismstandard.org/namespaces/basic/2.0/" xmlns:d="http://purl.org/dc/elements/1.1/" p:doi="10.1000/a1"><d:title><r:Alt><r:li>A &amp; B</r:li></r:Alt></d:title><d:creator><r:Seq><r:li>First Author</r:li><r:li>Second Author</r:li></r:Seq></d:creator><p:number>7</p:number><d:title>incomplete"#);
     assert_eq!(fields["prism:doi"], ["10.1000/a1"]);
     assert_eq!(fields["dc:title"], ["A & B"]);
     assert_eq!(fields["dc:creator"], ["First Author", "Second Author"]);
     assert_eq!(fields["prism:number"], ["7"]);
+    assert!(!diagnostics.is_empty());
 }

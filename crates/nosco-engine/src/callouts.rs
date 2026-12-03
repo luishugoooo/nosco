@@ -2,19 +2,23 @@ use crate::metadata::{year_mentions, year_suffix};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use nosco_models::{BibItem, BodyElement, Callout, CalloutKind, Document, Formula, Section};
+use nosco_models::{
+    BibItem, BodyElement, Callout, CalloutKind, CalloutMatch, Document, Formula, Section,
+};
 use regex::Regex;
 
 pub(crate) fn resolve(doc: &mut Document) {
-    let ref_by_label: HashMap<String, String> = doc
-        .references
-        .iter()
-        .filter_map(|bib| {
-            let id = bib.id.clone()?;
-            let label = bib.label.as_deref().map(normalize_label)?;
-            (!label.is_empty()).then_some((label, id))
-        })
-        .collect();
+    let mut ref_by_label: HashMap<String, Vec<String>> = HashMap::new();
+    for (label, id) in doc.references.iter().filter_map(|bib| {
+        let id = bib.id.clone()?;
+        let label = bib.label.as_deref().map(normalize_label)?;
+        (!label.is_empty()).then_some((label, id))
+    }) {
+        let ids = ref_by_label.entry(label).or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
 
     let fig_by_label: HashMap<String, String> = doc
         .figures
@@ -75,7 +79,7 @@ pub(crate) fn resolve(doc: &mut Document) {
 
 struct ResolveCtx<'a> {
     references: &'a [BibItem],
-    ref_by_label: HashMap<String, String>,
+    ref_by_label: HashMap<String, Vec<String>>,
     fig_by_label: HashMap<String, String>,
     fig_ids: Vec<Option<String>>,
     tab_by_label: HashMap<String, String>,
@@ -110,43 +114,49 @@ fn collect_formulas(sections: &[Section], out: &mut HashMap<String, String>) {
     }
 }
 
-fn is_numeric_citation_list(text: &str) -> bool {
-    text.contains(',')
-        && text.chars().any(|c| c.is_ascii_digit())
-        && text.chars().all(|c| {
-            c.is_ascii_digit()
-                || c.is_whitespace()
-                || matches!(c, ',' | '-' | '–' | '—' | '−' | '[' | ']' | '(' | ')')
+fn numeric_groups(text: &str, ctx: &ResolveCtx<'_>) -> Option<Vec<Vec<String>>> {
+    static NUMERIC: OnceLock<Regex> = OnceLock::new();
+    let numeric =
+        NUMERIC.get_or_init(|| Regex::new(r"^([0-9]{1,5})(?:\s*[-–—−]\s*([0-9]{1,5}))?$").unwrap());
+    let text = text.trim().trim_matches(['[', ']', '(', ')']).trim();
+    let ranges = text
+        .split([',', ';'])
+        .map(|part| {
+            let captures = numeric.captures(part.trim())?;
+            let first = captures[1].parse::<usize>().ok()?;
+            let last = captures
+                .get(2)
+                .and_then(|value| value.as_str().parse().ok())
+                .unwrap_or(first);
+            (first > 0 && last >= first).then_some(first..=last)
         })
+        .collect::<Option<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    Some(
+        ranges
+            .into_iter()
+            .flatten()
+            .filter(|number| seen.insert(*number))
+            .map(|number| {
+                let key = number.to_string();
+                if let Some(ids) = ctx.ref_by_label.get(&key) {
+                    return ids.clone();
+                }
+                ctx.footnote_by_label
+                    .get(&key)
+                    .or_else(|| {
+                        let item = ctx.references.get(number - 1)?;
+                        item.label.is_none().then_some(item.id.as_ref()).flatten()
+                    })
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
-fn split_callout(
-    callout: &Callout,
-    delimiters: impl Iterator<Item = (usize, usize)>,
-) -> Vec<Callout> {
-    let mut start = 0;
-    let mut parts = Vec::new();
-    for (end, next) in delimiters.chain(std::iter::once((callout.text.len(), callout.text.len()))) {
-        let segment = &callout.text[start..end];
-        let text = segment.trim_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ';' | ',')
-        });
-        if let Some(offset) = segment.find(text).filter(|_| !text.is_empty()) {
-            let char_start = callout.char_start + start + offset;
-            parts.push(Callout {
-                kind: callout.kind,
-                text: text.to_owned(),
-                target_id: None,
-                char_start,
-                char_end: char_start + text.len(),
-            });
-        }
-        start = next;
-    }
-    parts
-}
-
-fn split_bibliography_callout(callout: &Callout) -> Vec<Callout> {
+fn bibliography_parts(text: &str) -> Vec<&str> {
     static YEAR_AT_END: OnceLock<Regex> = OnceLock::new();
     static AUTHOR_AT_START: OnceLock<Regex> = OnceLock::new();
     let year_at_end = YEAR_AT_END.get_or_init(|| {
@@ -159,23 +169,19 @@ fn split_bibliography_callout(callout: &Callout) -> Vec<Callout> {
         )
         .expect("valid regex")
     });
-    let text = &callout.text;
-    let numeric = is_numeric_citation_list(text);
-    let mut delimiters = text
-        .match_indices([',', ';'])
-        .filter_map(|(offset, delimiter)| {
-            let next = offset + delimiter.len();
-            (delimiter == ";"
-                || numeric
-                || (year_at_end.is_match(&text[..offset])
-                    && author_at_start.is_match(&text[next..])))
-            .then_some((offset, next))
-        })
-        .peekable();
-    if delimiters.peek().is_none() {
-        return Vec::new();
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (end, delimiter) in text.match_indices([',', ';']) {
+        let next = end + delimiter.len();
+        if delimiter == ";"
+            || (year_at_end.is_match(&text[start..end]) && author_at_start.is_match(&text[next..]))
+        {
+            parts.push(&text[start..end]);
+            start = next;
+        }
     }
-    split_callout(callout, delimiters)
+    parts.push(&text[start..]);
+    parts
 }
 
 fn resolve_sections(sections: &mut [Section], ctx: &ResolveCtx<'_>) {
@@ -184,6 +190,9 @@ fn resolve_sections(sections: &mut [Section], ctx: &ResolveCtx<'_>) {
             if let BodyElement::Paragraph(paragraph) = elem {
                 let mut expanded = Vec::with_capacity(paragraph.callouts.len());
                 for mut callout in std::mem::take(&mut paragraph.callouts) {
+                    if callout.span_in(&paragraph.text).is_none() {
+                        continue;
+                    }
                     // The model can mistake author-year and bracketed code citations for formulas.
                     if callout.kind == CalloutKind::Formula {
                         let text = callout.text.trim();
@@ -201,19 +210,35 @@ fn resolve_sections(sections: &mut [Section], ctx: &ResolveCtx<'_>) {
                             callout.kind = CalloutKind::Bibr;
                         }
                     }
-                    if callout.kind == CalloutKind::Bibr {
-                        let pieces = split_bibliography_callout(&callout);
-                        if pieces.len() > 1 {
-                            for mut piece in pieces {
-                                piece.target_id = resolve_callout(&piece, ctx);
-                                expanded.push(piece);
-                            }
-                            continue;
-                        }
-                    }
-                    if callout.target_id.is_none() {
-                        callout.target_id = resolve_callout(&callout, ctx);
-                    }
+                    let groups = if callout.kind == CalloutKind::Bibr {
+                        numeric_groups(&callout.text, ctx).unwrap_or_else(|| {
+                            bibliography_parts(&callout.text)
+                                .into_iter()
+                                .map(|text| resolve_bibr(text, ctx))
+                                .collect()
+                        })
+                    } else {
+                        vec![resolve_callout(&callout, ctx).into_iter().collect()]
+                    };
+                    let mut seen = std::collections::HashSet::new();
+                    callout.target_ids = groups
+                        .iter()
+                        .flatten()
+                        .filter(|id| seen.insert(*id))
+                        .cloned()
+                        .collect();
+                    callout.target_match = if callout.target_ids.is_empty() {
+                        CalloutMatch::Unmatched
+                    } else if groups.iter().any(|ids| ids.len() > 1) {
+                        CalloutMatch::Ambiguous
+                    } else if groups.iter().any(Vec::is_empty) {
+                        CalloutMatch::Partial
+                    } else if groups.len() > 1 {
+                        CalloutMatch::Multiple
+                    } else {
+                        CalloutMatch::Single
+                    };
+                    callout.target_groups = groups;
                     expanded.push(callout);
                 }
                 paragraph.callouts = expanded;
@@ -225,7 +250,7 @@ fn resolve_sections(sections: &mut [Section], ctx: &ResolveCtx<'_>) {
 
 fn resolve_callout(callout: &Callout, ctx: &ResolveCtx<'_>) -> Option<String> {
     match callout.kind {
-        CalloutKind::Bibr => resolve_bibr(&callout.text, ctx),
+        CalloutKind::Bibr => None,
         CalloutKind::Figure => resolve_numbered(&callout.text, &ctx.fig_by_label, &ctx.fig_ids),
         CalloutKind::Table => resolve_numbered(&callout.text, &ctx.tab_by_label, &ctx.tab_ids),
         CalloutKind::Formula => {
@@ -265,26 +290,10 @@ fn resolve_numbered(
     None
 }
 
-fn resolve_bibr(text: &str, ctx: &ResolveCtx<'_>) -> Option<String> {
+fn resolve_bibr(text: &str, ctx: &ResolveCtx<'_>) -> Vec<String> {
     let norm = normalize_label(text);
-    if !norm.is_empty()
-        && let Some(id) = ctx.ref_by_label.get(&norm)
-    {
-        return Some(id.clone());
-    }
-
-    // Numeric reference like [1], (12), [3, 4], [5-7].
-    if let Some(first_num) = extract_first_bib_number(text) {
-        let key = first_num.to_string();
-        if let Some(id) = ctx.ref_by_label.get(&key) {
-            return Some(id.clone());
-        }
-        if let Some(id) = ctx.footnote_by_label.get(&key) {
-            return Some(id.clone());
-        }
-        if first_num >= 1 && first_num <= ctx.references.len() {
-            return ctx.references[first_num - 1].id.clone();
-        }
+    if let Some(ids) = ctx.ref_by_label.get(&norm) {
+        return ids.clone();
     }
 
     // Author-year matching: e.g. "(Smith et al., 2020a)" or "Wang (2008)".
@@ -310,11 +319,11 @@ fn resolve_bibr(text: &str, ctx: &ResolveCtx<'_>) -> Option<String> {
         .collect();
 
     if words.is_empty() && year.is_none() {
-        return None;
+        return Vec::new();
     }
 
-    let mut best: Option<((bool, usize), &str)> = None;
-    let mut tied = false;
+    let mut best = None;
+    let mut targets = Vec::new();
     for bib in ctx.references {
         let Some(id) = bib.id.as_deref() else {
             continue;
@@ -355,9 +364,11 @@ fn resolve_bibr(text: &str, ctx: &ResolveCtx<'_>) -> Option<String> {
         };
         let second_author_bonus = usize::from(
             first_author_match
-                && bib.authors.get(1).and_then(|a| a.last_name.as_deref()).is_some_and(|last| {
-                    surname_matches(last, &words)
-                }),
+                && bib
+                    .authors
+                    .get(1)
+                    .and_then(|a| a.last_name.as_deref())
+                    .is_some_and(|last| surname_matches(last, &words)),
         );
         let score = (
             suffix_match,
@@ -365,26 +376,15 @@ fn resolve_bibr(text: &str, ctx: &ResolveCtx<'_>) -> Option<String> {
                 + 2 * usize::from(year_match)
                 + second_author_bonus,
         );
-        match best {
-            None => {
-                best = Some((score, id));
-                tied = false;
-            }
-            Some((best_score, _)) if score > best_score => {
-                best = Some((score, id));
-                tied = false;
-            }
-            Some((best_score, _)) if score == best_score => {
-                tied = true;
-            }
-            _ => {}
+        if best.is_none_or(|best_score| score > best_score) {
+            best = Some(score);
+            targets.clear();
+        }
+        if best == Some(score) && !targets.iter().any(|target| target == id) {
+            targets.push(id.to_owned());
         }
     }
-    if !tied {
-        best.map(|(_, id)| id.to_owned())
-    } else {
-        None
-    }
+    targets
 }
 
 fn is_citation_code(text: &str) -> bool {
@@ -437,23 +437,6 @@ fn normalize_label(raw: &str) -> String {
         .trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '.' | ',' | ':' | ';' | ' '))
         .trim()
         .to_lowercase()
-}
-
-fn extract_first_bib_number(text: &str) -> Option<usize> {
-    static NUM_RE: OnceLock<Regex> = OnceLock::new();
-    let re = NUM_RE.get_or_init(|| Regex::new(r"\b(\d{1,4})\b").expect("valid regex"));
-    let trimmed = text.trim();
-    // Avoid mistaking a 4-digit publication year in an author-year callout for a ref index.
-    let has_letters = trimmed.chars().any(|c| c.is_alphabetic());
-    if has_letters {
-        return None;
-    }
-    let cap = re.captures(trimmed)?;
-    let n: usize = cap[1].parse().ok()?;
-    if (1800..=2100).contains(&n) {
-        return None;
-    }
-    Some(n)
 }
 
 fn extract_year(text: &str) -> Option<i32> {
@@ -510,9 +493,9 @@ mod tests {
                     callouts: vec![Callout {
                         kind: CalloutKind::Formula,
                         text: "[CW1]".into(),
-                        target_id: None,
-                        char_start: 0,
-                        char_end: 5,
+                        start: 0,
+                        end: 5,
+                        ..Default::default()
                     }],
                     ..Default::default()
                 })],
@@ -526,7 +509,7 @@ mod tests {
         };
         let callout = &paragraph.callouts[0];
         assert_eq!(callout.kind, CalloutKind::Bibr);
-        assert_eq!(callout.target_id.as_deref(), Some("code"));
+        assert_eq!(callout.target_ids, ["code"]);
     }
 
     #[test]
@@ -559,13 +542,10 @@ mod tests {
             formula_by_label: HashMap::new(),
             footnote_by_label: HashMap::new(),
         };
-        assert_eq!(
-            resolve_bibr("Shen et al., 2023B", &ctx).as_deref(),
-            Some("b")
-        );
-        assert_eq!(resolve_bibr("Shen (2023a)", &ctx).as_deref(), Some("a"));
-        assert_eq!(resolve_bibr("Shen (2023c)", &ctx), None);
-        assert_eq!(resolve_bibr("Shen (2023)", &ctx), None);
+        assert_eq!(resolve_bibr("Shen et al., 2023B", &ctx), ["b"]);
+        assert_eq!(resolve_bibr("Shen (2023a)", &ctx), ["a"]);
+        assert!(resolve_bibr("Shen (2023c)", &ctx).is_empty());
+        assert_eq!(resolve_bibr("Shen (2023)", &ctx), ["a", "b"]);
     }
 
     #[test]
@@ -617,37 +597,37 @@ mod tests {
                             Callout {
                                 kind: CalloutKind::Bibr,
                                 text: "[1]".into(),
-                                target_id: None,
-                                char_start: 4,
-                                char_end: 7,
+                                start: 4,
+                                end: 7,
+                                ..Default::default()
                             },
                             Callout {
                                 kind: CalloutKind::Bibr,
                                 text: "(Smith et al., 2020)".into(),
-                                target_id: None,
-                                char_start: 9,
-                                char_end: 29,
+                                start: 9,
+                                end: 29,
+                                ..Default::default()
                             },
                             Callout {
                                 kind: CalloutKind::Figure,
                                 text: "Fig. 1".into(),
-                                target_id: None,
-                                char_start: 31,
-                                char_end: 37,
+                                start: 31,
+                                end: 37,
+                                ..Default::default()
                             },
                             Callout {
                                 kind: CalloutKind::Table,
                                 text: "Table II".into(),
-                                target_id: None,
-                                char_start: 39,
-                                char_end: 47,
+                                start: 39,
+                                end: 47,
+                                ..Default::default()
                             },
                             Callout {
                                 kind: CalloutKind::Formula,
                                 text: "Eq. (3)".into(),
-                                target_id: None,
-                                char_start: 49,
-                                char_end: 56,
+                                start: 49,
+                                end: 56,
+                                ..Default::default()
                             },
                         ],
                         bboxes: Vec::new(),
@@ -669,11 +649,11 @@ mod tests {
         let BodyElement::Paragraph(p) = &doc.body[0].elements[0] else {
             panic!("expected paragraph");
         };
-        assert_eq!(p.callouts[0].target_id.as_deref(), Some("b0"));
-        assert_eq!(p.callouts[1].target_id.as_deref(), Some("b1"));
-        assert_eq!(p.callouts[2].target_id.as_deref(), Some("fig_0"));
-        assert_eq!(p.callouts[3].target_id.as_deref(), Some("tab_0"));
-        assert_eq!(p.callouts[4].target_id.as_deref(), Some("formula_0"));
+        assert_eq!(p.callouts[0].target_ids, ["b0"]);
+        assert_eq!(p.callouts[1].target_ids, ["b1"]);
+        assert_eq!(p.callouts[2].target_ids, ["fig_0"]);
+        assert_eq!(p.callouts[3].target_ids, ["tab_0"]);
+        assert_eq!(p.callouts[4].target_ids, ["formula_0"]);
     }
 
     #[test]
@@ -682,14 +662,26 @@ mod tests {
             references: vec![
                 BibItem {
                     id: Some("b0".into()),
-                    authors: vec![Person { last_name: Some("Müller".into()), ..Default::default() }],
-                    date: Some(Date { year: Some(2019), ..Default::default() }),
+                    authors: vec![Person {
+                        last_name: Some("Müller".into()),
+                        ..Default::default()
+                    }],
+                    date: Some(Date {
+                        year: Some(2019),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 BibItem {
                     id: Some("b1".into()),
-                    authors: vec![Person { last_name: Some("Smith".into()), ..Default::default() }],
-                    date: Some(Date { year: Some(2020), ..Default::default() }),
+                    authors: vec![Person {
+                        last_name: Some("Smith".into()),
+                        ..Default::default()
+                    }],
+                    date: Some(Date {
+                        year: Some(2020),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             ],
@@ -705,16 +697,16 @@ mod tests {
                         Callout {
                             kind: CalloutKind::Bibr,
                             text: "(Muller 2019; Smith et al., 2020a)".into(),
-                            target_id: None,
-                            char_start: 11,
-                            char_end: 45,
+                            start: 11,
+                            end: 45,
+                            ..Default::default()
                         },
                         Callout {
                             kind: CalloutKind::Figure,
                             text: "Fig. 2b".into(),
-                            target_id: None,
-                            char_start: 50,
-                            char_end: 57,
+                            start: 50,
+                            end: 57,
+                            ..Default::default()
                         },
                     ],
                     bboxes: Vec::new(),
@@ -729,12 +721,11 @@ mod tests {
         let BodyElement::Paragraph(p) = &doc.body[0].elements[0] else {
             panic!("expected paragraph");
         };
-        assert_eq!(p.callouts.len(), 3);
-        assert_eq!(p.callouts[0].text, "Muller 2019");
-        assert_eq!(p.callouts[0].target_id.as_deref(), Some("b0"));
-        assert_eq!(p.callouts[1].text, "Smith et al., 2020a");
-        assert_eq!(p.callouts[1].target_id.as_deref(), Some("b1"));
-        assert_eq!(p.callouts[2].target_id.as_deref(), Some("fig_1"));
+        assert_eq!(p.callouts.len(), 2);
+        assert_eq!(p.callouts[0].text, "(Muller 2019; Smith et al., 2020a)");
+        assert_eq!(p.callouts[0].target_ids, ["b0", "b1"]);
+        assert_eq!(p.callouts[0].target_match, CalloutMatch::Multiple);
+        assert_eq!(p.callouts[1].target_ids, ["fig_1"]);
     }
 
     #[test]
@@ -743,8 +734,14 @@ mod tests {
             references: vec![
                 BibItem {
                     id: Some("b0".into()),
-                    authors: vec![Person { last_name: Some("Sutskever".into()), ..Default::default() }],
-                    date: Some(Date { year: Some(2014), ..Default::default() }),
+                    authors: vec![Person {
+                        last_name: Some("Sutskever".into()),
+                        ..Default::default()
+                    }],
+                    date: Some(Date {
+                        year: Some(2014),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 BibItem {
@@ -760,16 +757,16 @@ mod tests {
                         Callout {
                             kind: CalloutKind::Bibr,
                             text: "[1, 2]".into(),
-                            target_id: None,
-                            char_start: 4,
-                            char_end: 10,
+                            start: 4,
+                            end: 10,
+                            ..Default::default()
                         },
                         Callout {
                             kind: CalloutKind::Formula,
                             text: "Sutskever et al. (2014)".into(),
-                            target_id: None,
-                            char_start: 15,
-                            char_end: 38,
+                            start: 15,
+                            end: 38,
+                            ..Default::default()
                         },
                     ],
                     bboxes: Vec::new(),
@@ -784,11 +781,10 @@ mod tests {
         let BodyElement::Paragraph(p) = &doc.body[0].elements[0] else {
             panic!("expected paragraph");
         };
-        assert_eq!(p.callouts.len(), 3);
-        assert_eq!(p.callouts[0].target_id.as_deref(), Some("b0"));
-        assert_eq!(p.callouts[1].target_id.as_deref(), Some("b1"));
-        assert_eq!(p.callouts[2].kind, CalloutKind::Bibr);
-        assert_eq!(p.callouts[2].target_id.as_deref(), Some("b0"));
+        assert_eq!(p.callouts.len(), 2);
+        assert_eq!(p.callouts[0].target_ids, ["b0", "b1"]);
+        assert_eq!(p.callouts[1].kind, CalloutKind::Bibr);
+        assert_eq!(p.callouts[1].target_ids, ["b0"]);
     }
 
     #[test]
@@ -818,9 +814,9 @@ mod tests {
                     callouts: vec![Callout {
                         kind: CalloutKind::Bibr,
                         text: text[start..].into(),
-                        char_start: start,
-                        char_end: text.len(),
-                        target_id: None,
+                        start,
+                        end: text.len(),
+                        ..Default::default()
                     }],
                     bboxes: Vec::new(),
                 })],
@@ -834,17 +830,57 @@ mod tests {
         let BodyElement::Paragraph(paragraph) = &doc.body[0].elements[0] else {
             panic!("expected paragraph");
         };
-        let expected = [
-            "Müller et al., 2019:12–14",
-            "Smith & Lee, 2020a",
-            "Öberg 2021",
-        ];
-        assert_eq!(paragraph.callouts.len(), expected.len());
-        for (index, (callout, expected_text)) in paragraph.callouts.iter().zip(expected).enumerate()
-        {
-            assert_eq!(callout.text, expected_text);
-            assert_eq!(&text[callout.char_start..callout.char_end], expected_text);
-            assert_eq!(callout.target_id, Some(format!("b{index}")));
+        assert_eq!(paragraph.callouts.len(), 1);
+        let callout = &paragraph.callouts[0];
+        assert_eq!(callout.span_in(text), Some(&text[start..]));
+        assert_eq!(callout.target_ids, ["b0", "b1", "b2"]);
+    }
+
+    #[test]
+    fn resolves_ranges_and_keeps_duplicate_labels_as_alternatives() {
+        let references = [5, 6, 6, 7, 8, 9]
+            .into_iter()
+            .enumerate()
+            .map(|(index, number)| BibItem {
+                id: Some(format!("b{index}")),
+                label: Some(number.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let text = "[5–7] [5-7] [5, 7-9]";
+        let mut doc = Document {
+            references,
+            body: vec![Section {
+                elements: vec![BodyElement::Paragraph(Paragraph {
+                    text: text.into(),
+                    callouts: ["[5–7]", "[5-7]", "[5, 7-9]"]
+                        .into_iter()
+                        .map(|citation| {
+                            let start = text.find(citation).unwrap();
+                            Callout {
+                                text: citation.into(),
+                                start,
+                                end: start + citation.len(),
+                                ..Default::default()
+                            }
+                        })
+                        .collect(),
+                    ..Default::default()
+                })],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        resolve(&mut doc);
+        let BodyElement::Paragraph(paragraph) = &doc.body[0].elements[0] else {
+            panic!("expected paragraph");
+        };
+        for callout in &paragraph.callouts[..2] {
+            assert_eq!(callout.target_ids, ["b0", "b1", "b2", "b3"]);
+            assert_eq!(callout.target_match, CalloutMatch::Ambiguous);
+            assert_eq!(callout.target_groups[1], ["b1", "b2"]);
         }
+        assert_eq!(paragraph.callouts[2].target_ids, ["b0", "b3", "b4", "b5"]);
+        assert_eq!(paragraph.callouts[2].target_match, CalloutMatch::Multiple);
     }
 }

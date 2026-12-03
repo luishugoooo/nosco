@@ -133,19 +133,28 @@ impl Alignment {
     }
 }
 
-struct Geometry<'a> {
+pub struct Geometry<'a> {
+    document: &'a LayoutDocument,
     pages: HashMap<usize, &'a PageInfo>,
     graphics: HashMap<usize, Vec<&'a GraphicObject>>,
 }
 
 impl<'a> Geometry<'a> {
-    fn new(doc: &'a LayoutDocument) -> Self {
+    pub fn new(doc: &'a LayoutDocument) -> Self {
         let pages = doc.pages.iter().map(|page| (page.number, page)).collect();
         let mut graphics: HashMap<_, Vec<_>> = HashMap::new();
         for graphic in &doc.graphics {
             graphics.entry(graphic.page).or_default().push(graphic);
         }
-        Self { pages, graphics }
+        Self {
+            document: doc,
+            pages,
+            graphics,
+        }
+    }
+
+    pub fn document(&self) -> &'a LayoutDocument {
+        self.document
     }
 
     fn graphics_near(&self, doc: &LayoutDocument, block: usize) -> [bool; 2] {
@@ -217,7 +226,14 @@ pub fn extract_segmentation_features(
 }
 
 pub fn extract_segmentation_input(doc: &LayoutDocument, lexicon: &Lexicon) -> SegmentationInput {
-    let geometry = Geometry::new(doc);
+    extract_segmentation_input_with_geometry(&Geometry::new(doc), lexicon)
+}
+
+pub fn extract_segmentation_input_with_geometry(
+    geometry: &Geometry<'_>,
+    lexicon: &Lexicon,
+) -> SegmentationInput {
+    let doc = geometry.document();
     let texts: Vec<_> = (0..doc.lines.len())
         .map(|i| line_text(doc.line_tokens(i)))
         .collect();
@@ -594,7 +610,15 @@ pub fn extract_fulltext_input(
     token_indices: &[usize],
     references: &[ReferenceCallout<'_>],
 ) -> FulltextInput {
-    fulltext_rows(doc, token_indices, references, None)
+    extract_fulltext_input_with_geometry(&Geometry::new(doc), token_indices, references)
+}
+
+pub fn extract_fulltext_input_with_geometry(
+    geometry: &Geometry<'_>,
+    token_indices: &[usize],
+    references: &[ReferenceCallout<'_>],
+) -> FulltextInput {
+    fulltext_rows(geometry, token_indices, references, None)
 }
 
 fn selected_char_positions(doc: &LayoutDocument, indices: &[usize]) -> (Vec<usize>, usize) {
@@ -615,12 +639,12 @@ fn selected_char_positions(doc: &LayoutDocument, indices: &[usize]) -> (Vec<usiz
 }
 
 fn fulltext_rows(
-    doc: &LayoutDocument,
+    geometry: &Geometry<'_>,
     indices: &[usize],
     references: &[ReferenceCallout<'_>],
     wanted: Option<&HashSet<usize>>,
 ) -> FulltextInput {
-    let geometry = Geometry::new(doc);
+    let doc = geometry.document();
     let tokens = selected_tokens(doc, indices);
     let (offsets, total) = selected_char_positions(doc, indices);
     let callouts = Callouts::new(references);
@@ -729,7 +753,7 @@ fn caption_rows(doc: &LayoutDocument, token_indices: &[usize]) -> FeatureMatrix 
     }
     let requested: HashSet<_> = token_indices.iter().copied().collect();
     let all: Vec<_> = (0..doc.tokens.len()).collect();
-    fulltext_rows(doc, &all, &[], Some(&requested)).select(token_indices)
+    fulltext_rows(&Geometry::new(doc), &all, &[], Some(&requested)).select(token_indices)
 }
 
 #[derive(Clone, Copy)]

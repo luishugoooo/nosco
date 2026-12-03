@@ -110,12 +110,6 @@ impl CrfModel {
         Self::from_gcrf_bytes(&fs::read(path)?)
     }
 
-    /// Load a GCRF file using an owned input buffer. This is the portable
-    /// fallback for callers that use the mmap loading entry point.
-    pub fn load_gcrf_mmap(path: impl AsRef<Path>) -> Result<Self, CrfError> {
-        Self::load_gcrf(path)
-    }
-
     pub fn from_gcrf_bytes(bytes: &[u8]) -> Result<Self, CrfError> {
         let (payload, checksum) = bytes.split_last_chunk::<8>().ok_or(INVALID)?;
         let mut input = Input(payload);

@@ -1,4 +1,5 @@
 mod eval;
+mod schema;
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,8 +8,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use nosco_engine::{Engine, convert_grobid_home};
-use nosco_models::{TeiOptions, header_to_tei_xml, references_to_tei_xml};
+use nosco_engine::{Engine, Operation, capabilities, convert_grobid_home, inspect_pdf_file};
+use nosco_models::{ExtractionStatus, TeiOptions, header_to_tei_xml, references_to_tei_xml};
 use rayon::prelude::*;
 
 #[derive(Parser)]
@@ -35,8 +36,46 @@ enum OutputFormat {
     Tei,
 }
 
+impl ProcessMode {
+    fn operation(self) -> Operation {
+        match self {
+            Self::Fulltext => Operation::Fulltext,
+            Self::Header => Operation::Header,
+            Self::References => Operation::References,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum JsonFormat {
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect PDF metadata and sampled text without CRF models.
+    Inspect {
+        input: PathBuf,
+        /// Number of physical pages to examine.
+        #[arg(long, default_value_t = nosco_engine::HEADER_SAMPLE_PAGES as u64, value_parser = clap::value_parser!(u64).range(1..))]
+        max_pages: u64,
+        #[arg(long, value_enum, default_value_t = JsonFormat::Json)]
+        format: JsonFormat,
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Report which operations the compact model pack supports.
+    Capabilities {
+        #[arg(long, short)]
+        models: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = JsonFormat::Json)]
+        format: JsonFormat,
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Print the versioned JSON Schema catalogue.
+    Schema,
+
     /// Convert an upstream GROBID `grobid-home` into a compact binary `.gcrf`/`.glex` asset pack.
     Setup {
         /// Path to upstream GROBID `grobid-home` directory (containing `models/` and `lexicon/`).
@@ -50,7 +89,7 @@ enum Command {
     Process {
         /// Input PDF file or directory containing PDFs.
         input: PathBuf,
-        /// Path to compact asset pack directory (or raw `grobid-home`).
+        /// Path to compact asset pack directory.
         #[arg(long, short)]
         models: PathBuf,
         /// Extraction mode.
@@ -146,6 +185,27 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Inspect {
+            input,
+            max_pages,
+            format: JsonFormat::Json,
+            pretty,
+        } => {
+            let options = nosco_pdf::ExtractOptions {
+                max_pages: Some(usize::try_from(max_pages)?),
+            };
+            print_json(&inspect_pdf_file(&input, options)?, pretty)
+        }
+        Command::Capabilities {
+            models,
+            format: JsonFormat::Json,
+            pretty,
+        } => {
+            let models = models.or_else(|| std::env::var_os("NOSCO_MODELS").map(PathBuf::from));
+            print_json(&capabilities(models.as_deref()), pretty)
+        }
+        Command::Schema => print_json(&schema::catalogue(), true),
+
         Command::Setup { grobid_home, out } => cmd_setup(&grobid_home, &out),
         Command::Process {
             input,
@@ -174,7 +234,7 @@ fn main() -> Result<()> {
             format,
             pretty,
         } => {
-            let engine = Engine::load(&models)?;
+            let engine = Engine::load_for_operation(&models, Operation::ParseCitation)?;
             let joined = text.join(" ");
             let bib = engine.parse_citation(&joined)?;
             let out = match format {
@@ -200,7 +260,12 @@ fn main() -> Result<()> {
             citation,
             pretty,
         } => {
-            let engine = Engine::load(&models)?;
+            let kind = if citation {
+                nosco_engine::ModelKind::NameCitation
+            } else {
+                nosco_engine::ModelKind::NameHeader
+            };
+            let engine = Engine::load_for_model(&models, kind)?;
             let joined = text.join(" ");
             let names = if citation {
                 engine.parse_citation_names(&joined)?
@@ -214,7 +279,8 @@ fn main() -> Result<()> {
             models,
             pretty,
         } => {
-            let engine = Engine::load(&models)?;
+            let engine =
+                Engine::load_for_model(&models, nosco_engine::ModelKind::AffiliationAddress)?;
             let affs = engine.parse_affiliations(&text.join(" "))?;
             print_json(&affs, pretty)
         }
@@ -223,7 +289,7 @@ fn main() -> Result<()> {
             models,
             pretty,
         } => {
-            let engine = Engine::load(&models)?;
+            let engine = Engine::load_for_model(&models, nosco_engine::ModelKind::Date)?;
             let dates = engine.parse_date(&text.join(" "))?;
             print_json(&dates, pretty)
         }
@@ -328,10 +394,7 @@ fn cmd_process(
     jobs: Option<usize>,
 ) -> Result<()> {
     configure_threads(jobs)?;
-    let engine = match mode {
-        ProcessMode::Header => Engine::load_for_header(models)?,
-        _ => Engine::load(models)?,
-    };
+    let engine = Engine::load_for_operation(models, mode.operation())?;
     let tei_opts = TeiOptions {
         pretty,
         include_coordinates: coords,
@@ -399,6 +462,9 @@ fn cmd_process(
         dt.as_secs_f64(),
         ok_count as f64 / dt.as_secs_f64().max(1e-9),
     );
+    if err_count > 0 {
+        bail!("{err_count} PDF(s) failed");
+    }
     Ok(())
 }
 
@@ -490,10 +556,7 @@ fn cmd_bench(
 ) -> Result<()> {
     configure_threads(jobs)?;
     let t_load = Instant::now();
-    let engine = match mode {
-        ProcessMode::Header => Engine::load_for_header(models)?,
-        _ => Engine::load(models)?,
-    };
+    let engine = Engine::load_for_operation(models, mode.operation())?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let pdfs = if input.is_file() {
@@ -507,50 +570,56 @@ fn cmd_bench(
 
     let mut total_pages = 0usize;
     let mut total_refs = 0usize;
-    let mut total_docs = 0usize;
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+    let mut partial = 0usize;
+    let mut failed = 0usize;
     let mut per_doc_ms = Vec::new();
 
     let t_run = Instant::now();
     for _ in 0..iterations.max(1) {
-        let stats: Vec<Result<(f64, usize, usize)>> = pdfs
+        let stats: Vec<_> = pdfs
             .par_iter()
             .map(|pdf| {
                 let ts = Instant::now();
-                let (pages, refs) = match mode {
-                    ProcessMode::Fulltext => {
-                        let d = engine.process_pdf_file(pdf)?;
-                        (d.page_count, d.references.len())
-                    }
-                    ProcessMode::Header => {
-                        let layout = nosco_pdf::extract_from_file(pdf)?;
-                        let pages = layout.pages.len();
-                        let _ = engine.process_header_layout(&layout)?;
-                        (pages, 0)
-                    }
-                    ProcessMode::References => {
-                        let layout = nosco_pdf::extract_from_file(pdf)?;
-                        let pages = layout.pages.len();
-                        let refs = engine.process_references_layout(&layout)?;
-                        (pages, refs.len())
-                    }
+                let result = match mode {
+                    ProcessMode::Fulltext => engine
+                        .process_pdf_file(pdf)
+                        .map(|doc| (doc.extraction, doc.references.len())),
+                    ProcessMode::Header => engine
+                        .process_header_file_with_summary(pdf)
+                        .map(|(_, summary)| (summary, 0)),
+                    ProcessMode::References => engine
+                        .process_references_file_with_summary(pdf)
+                        .map(|(references, summary)| (summary, references.len())),
                 };
-                Ok((ts.elapsed().as_secs_f64() * 1000.0, pages, refs))
+                (ts.elapsed().as_secs_f64() * 1000.0, result)
             })
             .collect();
 
-        for (ms, pages, refs) in stats.into_iter().flatten() {
-            per_doc_ms.push(ms);
-            total_pages += pages;
-            total_refs += refs;
-            total_docs += 1;
+        for (pdf, (ms, result)) in pdfs.iter().zip(stats) {
+            attempted += 1;
+            match result {
+                Ok((summary, refs)) => {
+                    match summary.extraction_status {
+                        ExtractionStatus::Complete => succeeded += 1,
+                        ExtractionStatus::Partial => partial += 1,
+                        ExtractionStatus::Failed => failed += 1,
+                    }
+                    per_doc_ms.push(ms);
+                    total_pages += summary.sampled_pages - summary.failed_pages.len();
+                    total_refs += refs;
+                }
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("error processing {}: {error}", pdf.display());
+                }
+            }
         }
     }
     let wall_s = t_run.elapsed().as_secs_f64();
     per_doc_ms.sort_by(f64::total_cmp);
-    let median_ms = per_doc_ms
-        .get(per_doc_ms.len() / 2)
-        .copied()
-        .unwrap_or(0.0);
+    let median_ms = per_doc_ms.get(per_doc_ms.len() / 2).copied().unwrap_or(0.0);
     let p95_ms = per_doc_ms
         .get((per_doc_ms.len() * 95) / 100)
         .copied()
@@ -558,11 +627,14 @@ fn cmd_bench(
 
     println!("=== nosco Benchmark ({mode:?}) ===");
     println!("Cold engine load : {load_ms:.1} ms");
-    println!("Documents        : {total_docs} ({total_pages} pages, {total_refs} refs)");
+    println!(
+        "Documents        : attempted={attempted} succeeded={succeeded} partial={partial} failed={failed}"
+    );
+    println!("Extracted        : {total_pages} pages, {total_refs} references");
     println!("Wall time        : {wall_s:.3} s");
     println!(
         "Throughput       : {:.2} PDF/s | {:.1} pages/s",
-        total_docs as f64 / wall_s.max(1e-9),
+        (succeeded + partial) as f64 / wall_s.max(1e-9),
         total_pages as f64 / wall_s.max(1e-9),
     );
     println!("Latency per PDF  : median={median_ms:.1} ms | p95={p95_ms:.1} ms");

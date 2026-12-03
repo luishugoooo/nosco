@@ -367,11 +367,7 @@ fn path_auto_loading_and_gzip() {
     );
 
     model.save_gcrf(&path).unwrap();
-    for restored in [
-        CrfModel::load_auto(&path),
-        CrfModel::load_gcrf(&path),
-        CrfModel::load_gcrf_mmap(&path),
-    ] {
+    for restored in [CrfModel::load_auto(&path), CrfModel::load_gcrf(&path)] {
         assert_eq!(model.stats(), restored.unwrap().stats());
     }
 }

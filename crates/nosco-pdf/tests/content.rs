@@ -1,10 +1,10 @@
 use std::io::Write;
 
-use nosco_pdf::{BoundingBox, GraphicKind, PdfError, extract_from_bytes};
 use lopdf::{
     Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
     dictionary,
 };
+use nosco_pdf::{BoundingBox, GraphicKind, PdfError, extract_from_bytes};
 
 fn simple_font(base_font: &str) -> Dictionary {
     dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => base_font, "Encoding" => "WinAnsiEncoding" }
@@ -359,7 +359,7 @@ fn windows_pages_recovers_bad_content_and_reads_catalog_metadata() {
         .extend([second.into(), third.into()]);
     pages.set("Count", 3);
     let xmp = source.add_object(Stream::new(dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
-        br#"<rdf:Description><prism:doi>10.1007/example123</prism:doi><dc:title>Catalog title</dc:title></rdf:Description>"#.to_vec()));
+        br#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"><prism:doi>10.1007/example123</prism:doi><dc:title>Catalog title</dc:title></rdf:Description>"#.to_vec()));
     source
         .get_object_mut(root)
         .unwrap()
@@ -374,22 +374,50 @@ fn windows_pages_recovers_bad_content_and_reads_catalog_metadata() {
         .unwrap()
         .set("WPS-ARTICLEDOI", lopdf::text_string("10.1007/example123"));
 
+    let label_leaf = source.add_object(dictionary! { "Nums" => vec![
+        0.into(), dictionary! { "S" => "r" }.into(),
+        1.into(), dictionary! { "S" => "D", "P" => lopdf::text_string("Main "), "St" => 3 }.into(),
+    ] });
+    source
+        .get_object_mut(root)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set(
+            "PageLabels",
+            dictionary! { "Kids" => vec![label_leaf.into()] },
+        );
+
     let data = bytes(source);
-    let layout =
-        extract_from_bytes_with_options(&data, ExtractOptions { max_pages: Some(2) }).unwrap();
+    let sample = |max_pages| {
+        extract_from_bytes_with_options(
+            &data,
+            ExtractOptions {
+                max_pages: Some(max_pages),
+            },
+        )
+        .unwrap()
+    };
+    let layout = sample(2);
+    let summary = layout.extraction_summary();
+    assert_eq!(summary.physical_page_count, 3);
+    assert_eq!(summary.sampled_pages, 2);
+    assert_eq!(summary.failed_pages.len(), 1);
+    assert_eq!(summary.failed_pages[0].page, 1);
     assert_eq!(
-        layout
-            .pages
-            .iter()
-            .map(|page| page.number)
-            .collect::<Vec<_>>(),
-        [2]
+        summary.extraction_status,
+        nosco_models::ExtractionStatus::Partial
     );
+    assert_eq!(summary.page_labels.unwrap(), ["i", "Main 3", "Main 4"]);
+    assert_eq!(layout.page(1).unwrap().number, 1);
+    assert!(layout.page(1).unwrap().error.is_some());
+    assert_eq!(layout.page(2).unwrap().number, 2);
+    assert!(layout.page(2).unwrap().error.is_none());
     assert_eq!(layout.metadata.xmp["dc:title"], ["Catalog title"]);
     assert_eq!(layout.metadata.doi.as_deref(), Some("10.1007/example123"));
-    assert!(matches!(
-        extract_from_bytes_with_options(&data, ExtractOptions { max_pages: Some(1) }),
-        Err(PdfError::Page { page: 1, .. })
-    ));
-    assert_eq!(extract_from_bytes(&data).unwrap().pages.len(), 2);
+    assert_eq!(
+        sample(1).extraction_summary().extraction_status,
+        nosco_models::ExtractionStatus::Failed
+    );
+    assert_eq!(extract_from_bytes(&data).unwrap().pages.len(), 3);
 }

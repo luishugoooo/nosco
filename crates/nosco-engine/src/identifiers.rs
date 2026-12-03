@@ -35,11 +35,23 @@ pattern!(
     r"(?i)\b(?:e[ \t]*[-–—−]?[ \t]*)?isbn(?:[ \t]*[-–—−]?[ \t]*(1[03])\b)?(?:[ \t]*\([^\r\n)]{1,25}\))?[ \t]*[:=]?[ \t]*(?:\r?\n[ \t]*)?([0-9](?:[ \t\-–—−‐]*[0-9x]){9,12})\b"
 );
 pattern!(URL, r"(?i)\b(?:https?://|www\.)[^\s<>\x22]+");
-pattern!(EMAIL, r"(?i)[a-z0-9.!#$%&'*+/=?^_`|~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}\b");
-pattern!(GROUP_EMAIL, r"(?i)\{([^{}@]+)\}@([a-z0-9-]+(?:\.[a-z0-9-]+)+)");
-pattern!(ORCID, r"(?i)\b(?:https?://orcid\.org/|ORCID\s*:?\s*)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b");
+pattern!(
+    EMAIL,
+    r"(?i)[a-z0-9.!#$%&'*+/=?^_`|~-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}\b"
+);
+pattern!(
+    GROUP_EMAIL,
+    r"(?i)\{([^{}@]+)\}@([a-z0-9-]+(?:\.[a-z0-9-]+)+)"
+);
+pattern!(
+    ORCID,
+    r"(?i)\b(?:https?://orcid\.org/|ORCID\s*:?\s*)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b"
+);
 pattern!(ATTACHED_NAME_MARKER, r"(?i)[⁰¹²³⁴⁵⁶⁷⁸⁹*∗†‡§¶′″]+");
-pattern!(AFFILIATION_LINE_MARKER, r"(?m)^\s*([⁰¹²³⁴⁵⁶⁷⁸⁹*∗†‡§¶]+|\[\d+\]|\d{1,2}[.)]?|[a-z][.)])\s+");
+pattern!(
+    AFFILIATION_LINE_MARKER,
+    r"(?m)^\s*([⁰¹²³⁴⁵⁶⁷⁸⁹*∗†‡§¶]+|\[\d+\]|\d{1,2}[.)]?|[a-z][.)])\s+"
+);
 pattern!(NAME_SEPARATOR, r"(?i)\bet\s+al\b\.?|\band\b|[;&]");
 pattern!(INITIALS, r"^(?:\p{Lu}\.?\s*){1,4}$");
 pattern!(ISO_DATE, r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b");
@@ -89,7 +101,12 @@ fn is_correction_target(text: &str, match_start: usize) -> bool {
         start += 1;
     }
     let before = text[start..match_start].to_ascii_lowercase();
-    for needle in ["correction to:", "corrigendum to:", "erratum to:", "retraction of:"] {
+    for needle in [
+        "correction to:",
+        "corrigendum to:",
+        "erratum to:",
+        "retraction of:",
+    ] {
         if let Some(pos) = before.rfind(needle) {
             let between = &before[pos + needle.len()..];
             if !DOI.is_match(between) {
@@ -132,6 +149,10 @@ fn normalize_doi(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn doi(text: &str) -> Option<String> {
+    split_dois(text).next()
+}
+
+pub(crate) fn split_dois(text: &str) -> impl Iterator<Item = String> {
     let decoded;
     let text = if text.contains('%') {
         decoded = decoded_url(text);
@@ -159,7 +180,8 @@ pub(crate) fn doi(text: &str) -> Option<String> {
         .chain(DOI.find_iter(text).map(|m| (m.start(), m.as_str())))
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(pos, _)| *pos);
-    let mut fallback = None;
+    let mut preferred = Vec::new();
+    let mut fallback = Vec::new();
     for (start, raw) in candidates {
         let Some(mut candidate) = normalize_doi(raw) else {
             continue;
@@ -167,11 +189,12 @@ pub(crate) fn doi(text: &str) -> Option<String> {
         if let Some(asset) = SUB_ASSET_DOI.find(&candidate) {
             candidate.truncate(asset.start());
         } else if !is_external_data_doi(&candidate) && !is_correction_target(text, start) {
-            return Some(candidate);
+            preferred.push(candidate);
+            continue;
         }
-        fallback.get_or_insert(candidate);
+        fallback.push(candidate);
     }
-    fallback
+    preferred.into_iter().chain(fallback)
 }
 
 pub(crate) fn article_doi_from_links(links: &[nosco_pdf::PdfLink]) -> Option<String> {
@@ -195,7 +218,11 @@ pub(crate) fn article_doi_from_links(links: &[nosco_pdf::PdfLink]) -> Option<Str
 }
 
 pub(crate) fn arxiv(text: &str) -> Option<String> {
-    ARXIV.captures_iter(text).find_map(|cap| {
+    arxiv_ids(text).next()
+}
+
+pub(crate) fn arxiv_ids(text: &str) -> impl Iterator<Item = String> + '_ {
+    ARXIV.captures_iter(text).filter_map(|cap| {
         let id = cap[1].replace([' ', '\t'], "");
         let date = id.rsplit('/').next()?.get(..4)?;
         let month = date[2..].parse::<u8>().ok()?;
@@ -226,7 +253,12 @@ fn digits(text: &str) -> Vec<u32> {
 }
 
 pub(crate) fn isbn(text: &str) -> Option<String> {
-    let mut best = None;
+    isbns(text).next()
+}
+
+pub(crate) fn isbns(text: &str) -> impl Iterator<Item = String> {
+    let mut isbn13 = Vec::new();
+    let mut isbn10 = Vec::new();
     for cap in ISBN.captures_iter(text) {
         let value = cap[2]
             .replace([' ', '\t', '-', '–', '—', '−', '‐'], "")
@@ -261,14 +293,15 @@ pub(crate) fn isbn(text: &str) -> Option<String> {
             }
             _ => false,
         };
-        if valid && digits.len() == 13 {
-            return Some(value);
-        }
         if valid {
-            best.get_or_insert(value);
+            if digits.len() == 13 {
+                isbn13.push(value);
+            } else {
+                isbn10.push(value);
+            }
         }
     }
-    best
+    isbn13.into_iter().chain(isbn10)
 }
 
 pub(crate) fn issn(text: &str, electronic: bool) -> Option<String> {
@@ -314,7 +347,10 @@ pub(crate) fn emails_from_links(links: &[nosco_pdf::PdfLink]) -> Vec<String> {
         {
             let addr = rest.split('?').next().unwrap_or(rest).trim();
             for email in emails(addr) {
-                if !result.iter().any(|e: &String| e.eq_ignore_ascii_case(&email)) {
+                if !result
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(&email))
+                {
                     result.push(email);
                 }
             }
@@ -323,7 +359,9 @@ pub(crate) fn emails_from_links(links: &[nosco_pdf::PdfLink]) -> Vec<String> {
     result
 }
 
-pub(crate) fn orcids_from_links(links: &[nosco_pdf::PdfLink]) -> Vec<(nosco_pdf::BoundingBox, String)> {
+pub(crate) fn orcids_from_links(
+    links: &[nosco_pdf::PdfLink],
+) -> Vec<(nosco_pdf::BoundingBox, String)> {
     let mut result = Vec::new();
     for link in links.iter().filter(|link| link.page <= 6) {
         if link.uri.to_ascii_lowercase().contains("orcid.org/")
@@ -343,7 +381,10 @@ pub(crate) fn emails(text: &str) -> Vec<String> {
     let mut result = Vec::new();
     for m in EMAIL.find_iter(text) {
         let value = m.as_str().trim_start_matches('.');
-        if !result.iter().any(|s: &String| s.eq_ignore_ascii_case(value)) {
+        if !result
+            .iter()
+            .any(|s: &String| s.eq_ignore_ascii_case(value))
+        {
             result.push(value.to_owned());
         }
     }
@@ -371,15 +412,25 @@ mod tests {
         assert_eq!(capture(&ARXIV, text).as_deref(), Some("hep-th/9901001"));
         assert_eq!(capture(&PMID, text).as_deref(), Some("12345"));
         assert_eq!(capture(&PMCID, text).as_deref(), Some("PMC5678"));
-        assert_eq!(capture(&ORCID, text).as_deref(), Some("0000-0002-1825-0097"));
+        assert_eq!(
+            capture(&ORCID, text).as_deref(),
+            Some("0000-0002-1825-0097")
+        );
         assert_eq!(emails(text), ["alice+lab@example.edu"]);
-        assert_eq!(emails("{alice, bob}@example.org"), ["alice@example.org", "bob@example.org"]);
+        assert_eq!(
+            emails("{alice, bob}@example.org"),
+            ["alice@example.org", "bob@example.org"]
+        );
     }
 
     #[test]
     fn rejoins_line_wrapped_plos_doi() {
-        let wrapped = "Citation: Smith J (2026) PLOS Biol. https://doi.org/10.1371/journal.\npbio.3004065";
-        assert_eq!(doi(wrapped).as_deref(), Some("10.1371/journal.pbio.3004065"));
+        let wrapped =
+            "Citation: Smith J (2026) PLOS Biol. https://doi.org/10.1371/journal.\npbio.3004065";
+        assert_eq!(
+            doi(wrapped).as_deref(),
+            Some("10.1371/journal.pbio.3004065")
+        );
     }
 
     #[test]
@@ -387,14 +438,22 @@ mod tests {
         let corr = "Correction to: Nature Communications https://doi.org/10.1038/s41467-024-50340-x, published online 15 July 2024\nhttps://doi.org/10.1038/s41467-026-79730-z";
         assert_eq!(doi(corr).as_deref(), Some("10.1038/s41467-026-79730-z"));
 
-        let links = vec![
-            nosco_pdf::PdfLink {
+        let links = vec![nosco_pdf::PdfLink {
+            page: 1,
+            bbox: nosco_pdf::BoundingBox {
                 page: 1,
-                bbox: nosco_pdf::BoundingBox { page: 1, x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
-                uri: "http://crossmark.crossref.org/dialog/?doi=10.1038/s41467-026-78753-w&domain=pdf".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
             },
-        ];
-        assert_eq!(article_doi_from_links(&links).as_deref(), Some("10.1038/s41467-026-78753-w"));
+            uri: "http://crossmark.crossref.org/dialog/?doi=10.1038/s41467-026-78753-w&domain=pdf"
+                .into(),
+        }];
+        assert_eq!(
+            article_doi_from_links(&links).as_deref(),
+            Some("10.1038/s41467-026-78753-w")
+        );
     }
 }
 
