@@ -84,7 +84,10 @@ pub fn run_eval(engine: &Engine, dataset_root: &Path, limit: Option<usize>) -> R
             .map(|r| dataset_root.join(r))
             .find(|p| p.is_dir())
         else {
-            println!("{name}: skipped (directory not found under {})", dataset_root.display());
+            println!(
+                "{name}: skipped (directory not found under {})",
+                dataset_root.display()
+            );
             continue;
         };
 
@@ -108,7 +111,7 @@ pub fn run_eval(engine: &Engine, dataset_root: &Path, limit: Option<usize>) -> R
             continue;
         }
 
-        let model = engine.model(kind);
+        let model = engine.model(kind)?;
         let lexicon = engine.lexicon();
         let mut scratch = DecodeScratch::new();
         let mut per_label: BTreeMap<String, LabelCounts> = BTreeMap::new();

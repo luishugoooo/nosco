@@ -1,10 +1,12 @@
 use std::{ops::Range, sync::LazyLock};
 
 use nosco_crf::DecodeScratch;
-use nosco_features::{FulltextInput, ReferenceCallout, extract_fulltext_input};
+use nosco_features::{
+    FulltextInput, Geometry, ReferenceCallout, extract_fulltext_input_with_geometry,
+};
 use nosco_models::{
-    BodyElement, Callout, CalloutKind, Document, Figure, Formula, Paragraph, Section,
-    Table, TableCell, TableRow,
+    BodyElement, Callout, CalloutKind, Document, Figure, Formula, Paragraph, Section, Table,
+    TableCell, TableRow,
 };
 use nosco_pdf::{BoundingBox, GraphicKind, LayoutDocument, LayoutToken};
 use regex::Regex;
@@ -12,35 +14,46 @@ use regex::Regex;
 use crate::spans::{append, bbox, bboxes, clean, render, spans};
 use crate::{Engine, EngineError, ModelKind};
 
-static SECTION_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"^((?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)[.)]?|(?:[IVXLCDM]+|[A-Z])[.)])\s+(\S.*)$"
-).unwrap());
-static OBJECT_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+static SECTION_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^((?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)[.)]?|(?:[IVXLCDM]+|[A-Z])[.)])\s+(\S.*)$")
+        .unwrap()
+});
+static OBJECT_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
     r"(?i)\b(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:fig(?:ure)?s?\.?|tables?|tabs?\.?|schemes?|charts?|plates?)\s*([a-z]?\d+(?:\.\d+)?|[ivxlcdm]+)\b"
-).unwrap());
-static PLOS_OBJECT_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"(?i)\b(s\d+)\s+(?:fig(?:ure)?\.?|table|tab\.)\b"
-).unwrap());
-static FIGURE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+).unwrap()
+});
+static PLOS_OBJECT_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(s\d+)\s+(?:fig(?:ure)?\.?|table|tab\.)\b").unwrap());
+static FIGURE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
     r"(?i)^(?:(?:extended\s+data|supplementary|supp\.?)\s+)?(?:fig(?:ure)?|s\d+\s+fig|scheme|chart|plate|box)\b"
-).unwrap());
-static EQUATION_LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"\s*\(([A-Za-z]?\d+(?:\.\d+)?[a-z]?)\)\s*[,.;]?\s*$"
-).unwrap());
-static EQUATION_LABEL_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"^\s*\(([A-Za-z]?\d+(?:\.\d+)?[a-z]?)\)\s+"
-).unwrap());
+).unwrap()
+});
+static EQUATION_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\(([A-Za-z]?\d+(?:\.\d+)?[a-z]?)\)\s*[,.;]?\s*$").unwrap());
+static EQUATION_LABEL_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\(([A-Za-z]?\d+(?:\.\d+)?[a-z]?)\)\s+").unwrap());
 
 impl Engine {
     pub(crate) fn fulltext(
-        &self, document: &mut Document, layout: &LayoutDocument, indices: &[usize],
-        scratch: &mut DecodeScratch, mut next_formula: usize,
+        &self,
+        document: &mut Document,
+        geometry: &Geometry<'_>,
+        indices: &[usize],
+        scratch: &mut DecodeScratch,
+        mut next_formula: usize,
     ) -> Result<Vec<Section>, EngineError> {
-        let references: Vec<_> = document.references.iter().map(|item| ReferenceCallout {
-            label: item.label.as_deref(),
-            first_author: item.authors.first().and_then(|p| p.last_name.as_deref()),
-        }).collect();
-        let input = extract_fulltext_input(layout, indices, &references);
+        let layout = geometry.document();
+        let references: Vec<_> = document
+            .references
+            .iter()
+            .map(|item| ReferenceCallout {
+                label: item.label.as_deref(),
+                first_author: item.authors.first().and_then(|p| p.last_name.as_deref()),
+            })
+            .collect();
+        let input = extract_fulltext_input_with_geometry(geometry, indices, &references);
         let labels = self.tag(ModelKind::Fulltext, &input.features, scratch)?;
         let mut sections = Vec::new();
         let mut section = Section::default();
@@ -73,7 +86,10 @@ impl Engine {
                     let mut selected = indices.to_vec();
                     let mut text = render(layout, indices, self.lexicon(), false).text;
                     let mut label = pending_equation_label.take();
-                    if spans.peek().is_some_and(|next| next.tag == "<equation_label>") {
+                    if spans
+                        .peek()
+                        .is_some_and(|next| next.tag == "<equation_label>")
+                    {
                         let next = &input.token_indices[spans.next().unwrap().rows];
                         label = Some(render(layout, next, self.lexicon(), false).text);
                         selected.extend_from_slice(next);
@@ -111,13 +127,17 @@ impl Engine {
                 "<figure>" | "<table>" => {
                     paragraph.flush(&mut section, layout, self.lexicon());
                     let mut end = span.rows.end;
-                    while spans.peek().is_some_and(|next| next.tag == span.tag
-                        && labels[next.rows.start] == span.tag)
-                    {
+                    while spans.peek().is_some_and(|next| {
+                        next.tag == span.tag && labels[next.rows.start] == span.tag
+                    }) {
                         end = spans.next().unwrap().rows.end;
                     }
                     let indices = &input.token_indices[span.rows.start..end];
-                    let kind = if span.tag == "<figure>" { ModelKind::Figure } else { ModelKind::Table };
+                    let kind = if span.tag == "<figure>" {
+                        ModelKind::Figure
+                    } else {
+                        ModelKind::Table
+                    };
                     let object = self.extract_object(layout, &input, indices, kind, scratch)?;
                     if kind == ModelKind::Figure {
                         let image = nearby_image(layout, indices, &document.figures);
@@ -181,8 +201,12 @@ impl Engine {
     }
 
     fn extract_object(
-        &self, layout: &LayoutDocument, input: &FulltextInput, indices: &[usize],
-        kind: ModelKind, scratch: &mut DecodeScratch,
+        &self,
+        layout: &LayoutDocument,
+        input: &FulltextInput,
+        indices: &[usize],
+        kind: ModelKind,
+        scratch: &mut DecodeScratch,
     ) -> Result<DisplayObject, EngineError> {
         let labels = self.tag(kind, &input.select(indices), scratch)?;
         let mut object = DisplayObject::default();
@@ -260,23 +284,32 @@ impl ParagraphBuilder {
         self.markers.push((kind, start..self.indices.len()));
     }
 
-    fn flush(&mut self, section: &mut Section, layout: &LayoutDocument, lexicon: &nosco_lexicon::Lexicon) {
+    fn flush(
+        &mut self,
+        section: &mut Section,
+        layout: &LayoutDocument,
+        lexicon: &nosco_lexicon::Lexicon,
+    ) {
         if self.indices.is_empty() {
             return;
         }
         let rendered = render(layout, &self.indices, lexicon, false);
-        let callouts = self.markers.drain(..).filter_map(|(kind, rows)| {
-            let start = rendered.offsets[rows.start].start;
-            let end = rendered.offsets[rows.end - 1].end;
-            let text = rendered.text.get(start..end)?;
-            (!text.is_empty()).then(|| Callout {
-                kind,
-                text: text.to_owned(),
-                char_start: start,
-                char_end: end,
-                target_id: None,
+        let callouts = self
+            .markers
+            .drain(..)
+            .filter_map(|(kind, rows)| {
+                let start = rendered.offsets[rows.start].start;
+                let end = rendered.offsets[rows.end - 1].end;
+                let text = rendered.text.get(start..end)?;
+                (!text.is_empty()).then(|| Callout {
+                    kind,
+                    text: text.to_owned(),
+                    start,
+                    end,
+                    ..Default::default()
+                })
             })
-        }).collect();
+            .collect();
         section.elements.push(BodyElement::Paragraph(Paragraph {
             text: rendered.text,
             callouts,
@@ -290,7 +323,10 @@ impl ParagraphBuilder {
 fn section_heading(text: &str) -> (Option<String>, Option<String>) {
     let text = text.trim();
     if let Some(parts) = SECTION_NUMBER.captures(text) {
-        return (Some(parts[1].trim_end_matches(['.', ')']).to_owned()), Some(parts[2].to_owned()));
+        return (
+            Some(parts[1].trim_end_matches(['.', ')']).to_owned()),
+            Some(parts[2].to_owned()),
+        );
     }
     (None, (!text.is_empty()).then(|| text.to_owned()))
 }
@@ -306,8 +342,15 @@ fn nest_sections(sections: Vec<Section>) -> Vec<Section> {
     let mut open: Vec<Section> = Vec::new();
     for section in sections {
         while let Some(parent) = open.last() {
-            let descendant = parent.number.as_ref().zip(section.number.as_ref())
-                .is_some_and(|(prefix, number)| number.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.')));
+            let descendant = parent
+                .number
+                .as_ref()
+                .zip(section.number.as_ref())
+                .is_some_and(|(prefix, number)| {
+                    number
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                });
             if descendant {
                 break;
             }
@@ -331,24 +374,49 @@ fn close_section(open: &mut Vec<Section>, roots: &mut Vec<Section>) {
 }
 
 pub(crate) fn formula_count(sections: &[Section]) -> usize {
-    sections.iter().map(|s| s.elements.iter().filter(|e| matches!(e, BodyElement::Formula(_))).count()
-        + formula_count(&s.subsections)).sum()
+    sections
+        .iter()
+        .map(|s| {
+            s.elements
+                .iter()
+                .filter(|e| matches!(e, BodyElement::Formula(_)))
+                .count()
+                + formula_count(&s.subsections)
+        })
+        .sum()
 }
 
-fn nearby_image(layout: &LayoutDocument, indices: &[usize], used: &[Figure]) -> Option<BoundingBox> {
+fn nearby_image(
+    layout: &LayoutDocument,
+    indices: &[usize],
+    used: &[Figure],
+) -> Option<BoundingBox> {
     let first = layout.tokens.get(*indices.first()?)?.bbox;
-    let bounds = indices.iter().map(|&i| layout.tokens[i].bbox).take_while(|b| b.page == first.page)
+    let bounds = indices
+        .iter()
+        .map(|&i| layout.tokens[i].bbox)
+        .take_while(|b| b.page == first.page)
         .fold(first, |a, b| a.union(&b));
-    layout.graphics.iter().filter(|image| matches!(image.kind, GraphicKind::Image)).filter_map(|image| {
-        let image = image.bbox;
-        if image.page != bounds.page || image.x >= bounds.x2() || bounds.x >= image.x2()
-            || used.iter().any(|figure| figure.bboxes.iter().any(|b| *b == bbox(image)))
-        {
-            return None;
-        }
-        let distance = (image.y - bounds.y2()).max(bounds.y - image.y2()).max(0.0);
-        (distance <= 50.0).then_some((distance, image))
-    }).min_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, bbox)| bbox)
+    layout
+        .graphics
+        .iter()
+        .filter(|image| matches!(image.kind, GraphicKind::Image))
+        .filter_map(|image| {
+            let image = image.bbox;
+            if image.page != bounds.page
+                || image.x >= bounds.x2()
+                || bounds.x >= image.x2()
+                || used
+                    .iter()
+                    .any(|figure| figure.bboxes.iter().any(|b| *b == bbox(image)))
+            {
+                return None;
+            }
+            let distance = (image.y - bounds.y2()).max(bounds.y - image.y2()).max(0.0);
+            (distance <= 50.0).then_some((distance, image))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, bbox)| bbox)
 }
 
 #[derive(Debug)]
@@ -359,7 +427,9 @@ struct GridCell {
 }
 
 fn table_rows(layout: &LayoutDocument, indices: &[usize]) -> Vec<TableRow> {
-    let mut tokens: Vec<_> = indices.iter().map(|&i| &layout.tokens[i])
+    let mut tokens: Vec<_> = indices
+        .iter()
+        .map(|&i| &layout.tokens[i])
         .filter(|t| !t.text.trim().is_empty() && t.bbox.x.is_finite() && t.bbox.y.is_finite())
         .collect();
     let center = |t: &LayoutToken| t.bbox.y + t.bbox.height / 2.0;
@@ -368,7 +438,8 @@ fn table_rows(layout: &LayoutDocument, indices: &[usize]) -> Vec<TableRow> {
     for token in tokens {
         if let Some(row) = visual_rows.last_mut()
             && row[0].page == token.page
-            && (center(row[0]) - center(token)).abs() <= (token.bbox.height.min(row[0].bbox.height) * 0.4).max(1.5)
+            && (center(row[0]) - center(token)).abs()
+                <= (token.bbox.height.min(row[0].bbox.height) * 0.4).max(1.5)
         {
             row.push(token);
         } else {
@@ -385,13 +456,19 @@ fn table_rows(layout: &LayoutDocument, indices: &[usize]) -> Vec<TableRow> {
             if let Some(cell) = cells.last_mut()
                 && token.bbox.x - cell.right <= (token.font_size * 0.7).max(2.5)
             {
-                if previous.is_some_and(|p| p.space_after || token.bbox.x - cell.right > token.font_size * 0.2) {
+                if previous.is_some_and(|p| {
+                    p.space_after || token.bbox.x - cell.right > token.font_size * 0.2
+                }) {
                     cell.text.push(' ');
                 }
                 cell.text.push_str(text);
                 cell.right = cell.right.max(token.bbox.x2());
             } else {
-                cells.push(GridCell { text: text.to_owned(), left: token.bbox.x, right: token.bbox.x2() });
+                cells.push(GridCell {
+                    text: text.to_owned(),
+                    left: token.bbox.x,
+                    right: token.bbox.x2(),
+                });
             }
             previous = Some(token);
         }
@@ -400,7 +477,9 @@ fn table_rows(layout: &LayoutDocument, indices: &[usize]) -> Vec<TableRow> {
 
     // The densest row supplies the initial columns. Allow right-aligned
     // numeric cells and add columns seen only on other rows.
-    let Some(anchor_row) = rows.iter().max_by_key(|row| row.len()) else { return Vec::new() };
+    let Some(anchor_row) = rows.iter().max_by_key(|row| row.len()) else {
+        return Vec::new();
+    };
     let mut columns: Vec<_> = anchor_row.iter().map(|c| (c.left, c.right)).collect();
     for row in &rows {
         let mut start = 0;
@@ -414,24 +493,41 @@ fn table_rows(layout: &LayoutDocument, indices: &[usize]) -> Vec<TableRow> {
             }
         }
     }
-    rows.into_iter().enumerate().map(|(row, cells)| {
-        let mut result = vec![TableCell { rows: 1, cols: 1, is_header: row == 0, ..Default::default() }; columns.len()];
-        let mut start = 0;
-        for cell in cells {
-            if let Some(index) = aligned_column(&columns, &cell, start) {
-                result[index].text = cell.text;
-                start = index + 1;
+    rows.into_iter()
+        .enumerate()
+        .map(|(row, cells)| {
+            let mut result = vec![
+                TableCell {
+                    rows: 1,
+                    cols: 1,
+                    is_header: row == 0,
+                    ..Default::default()
+                };
+                columns.len()
+            ];
+            let mut start = 0;
+            for cell in cells {
+                if let Some(index) = aligned_column(&columns, &cell, start) {
+                    result[index].text = cell.text;
+                    start = index + 1;
+                }
             }
-        }
-        TableRow { cells: result }
-    }).collect()
+            TableRow { cells: result }
+        })
+        .collect()
 }
 
 fn aligned_column(columns: &[(f64, f64)], cell: &GridCell, start: usize) -> Option<usize> {
-    columns.iter().enumerate().skip(start).filter_map(|(i, (left, right))| {
-        let distance = (left - cell.left).abs().min((right - cell.right).abs());
-        (distance <= 4.0).then_some((i, distance))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
+    columns
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(i, (left, right))| {
+            let distance = (left - cell.left).abs().min((right - cell.right).abs());
+            (distance <= 4.0).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
 }
 
 #[cfg(test)]
@@ -441,26 +537,49 @@ mod tests {
 
     #[test]
     fn parses_and_nests_numbered_sections() {
-        for (text, number, title) in [("1 Introduction", "1", "Introduction"), ("2.3.1 A result", "2.3.1", "A result"),
-            ("I. Methods", "I", "Methods"), ("A. Appendix", "A", "Appendix")]
-        {
-            assert_eq!(section_heading(text), (Some(number.into()), Some(title.into())));
+        for (text, number, title) in [
+            ("1 Introduction", "1", "Introduction"),
+            ("2.3.1 A result", "2.3.1", "A result"),
+            ("I. Methods", "I", "Methods"),
+            ("A. Appendix", "A", "Appendix"),
+        ] {
+            assert_eq!(
+                section_heading(text),
+                (Some(number.into()), Some(title.into()))
+            );
         }
-        let input = ["1 Introduction", "1.1 Scope", "1.1.1 Prior work", "2. Methods"].map(|heading| {
+        let input = [
+            "1 Introduction",
+            "1.1 Scope",
+            "1.1.1 Prior work",
+            "2. Methods",
+        ]
+        .map(|heading| {
             let (number, title) = section_heading(heading);
-            Section { number, title, ..Default::default() }
+            Section {
+                number,
+                title,
+                ..Default::default()
+            }
         });
         let tree = nest_sections(input.to_vec());
         assert_eq!(tree.len(), 2);
-        assert_eq!(tree[0].subsections[0].subsections[0].number.as_deref(), Some("1.1.1"));
+        assert_eq!(
+            tree[0].subsections[0].subsections[0].number.as_deref(),
+            Some("1.1.1")
+        );
     }
 
     #[test]
     fn aligns_table_columns_with_missing_cells_and_jitter() {
         let mut layout = LayoutDocument::default();
-        for (text, x, y, width) in [("Name", 0.0, 10.0, 20.0), ("Value", 50.0, 10.8, 20.0),
-            ("Count", 100.0, 10.2, 20.0), ("β", 0.5, 20.0, 5.0), ("4", 114.0, 20.2, 6.0)]
-        {
+        for (text, x, y, width) in [
+            ("Name", 0.0, 10.0, 20.0),
+            ("Value", 50.0, 10.8, 20.0),
+            ("Count", 100.0, 10.2, 20.0),
+            ("β", 0.5, 20.0, 5.0),
+            ("4", 114.0, 20.2, 6.0),
+        ] {
             let mut token = test_token(text);
             token.bbox = BoundingBox::new(1, x, y, width, 8.0);
             layout.tokens.push(token);
@@ -468,6 +587,13 @@ mod tests {
         let rows = table_rows(&layout, &[0, 4, 2, 1, 3]);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].cells.iter().all(|cell| cell.is_header));
-        assert_eq!(rows[1].cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["β", "", "4"]);
+        assert_eq!(
+            rows[1]
+                .cells
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>(),
+            ["β", "", "4"]
+        );
     }
 }

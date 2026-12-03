@@ -29,7 +29,7 @@ pub fn to_tei_xml(doc: &Document, opts: &TeiOptions) -> Result<String, ModelErro
     xml.writer
         .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
     xml.element("TEI", &[TEI_NS], |xml| {
-        xml.header(&doc.header, doc.page_count, &[])?;
+        xml.header(&doc.header, doc.extraction.physical_page_count, &[])?;
         xml.element("text", &[], |xml| {
             xml.element("body", &[], |xml| {
                 for section in &doc.body {
@@ -197,13 +197,23 @@ impl<'a> TeiWriter<'a> {
                     CalloutKind::Formula => "formula",
                     CalloutKind::Footnote => "foot",
                 };
-                let target = callout
-                    .target_id
-                    .as_deref()
+                let targets = if callout.target_match == crate::CalloutMatch::Ambiguous {
+                    callout
+                        .target_groups
+                        .iter()
+                        .filter(|group| group.len() == 1)
+                        .flatten()
+                        .collect::<Vec<_>>()
+                } else {
+                    callout.target_ids.iter().collect()
+                };
+                let target = targets
+                    .into_iter()
                     .map(|id| id.trim().trim_start_matches('#'))
                     .filter(|id| !id.is_empty())
                     .map(|id| format!("#{id}"))
-                    .unwrap_or_default();
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 xml.element("ref", &[("type", kind), ("target", &target)], |xml| {
                     xml.text(&text[start..end])
                 })?;
@@ -318,34 +328,12 @@ impl<'a> TeiWriter<'a> {
 /// Resolve both byte offsets and character offsets without changing paragraph text.
 /// For overlapping ranges, prefer the first start and then the longest span.
 fn callout_spans(paragraph: &Paragraph) -> Vec<(usize, usize, &Callout)> {
-    let text = &paragraph.text;
-    let is_unicode = !paragraph.callouts.is_empty() && !text.is_ascii();
-    let mut boundaries = None;
-    let mut spans = Vec::new();
-    for callout in &paragraph.callouts {
-        let (start, end) = (callout.char_start, callout.char_end);
-        if start >= end {
-            continue;
-        }
-        let bytes = text.get(start..end);
-        if is_unicode && !callout.text.is_empty() && bytes != Some(callout.text.as_str()) {
-            let boundaries = boundaries.get_or_insert_with(|| {
-                text.char_indices()
-                    .map(|(idx, _)| idx)
-                    .chain([text.len()])
-                    .collect::<Vec<_>>()
-            });
-            if let (Some(&start), Some(&end)) = (boundaries.get(start), boundaries.get(end))
-                && text[start..end] == callout.text
-            {
-                spans.push((start, end, callout));
-                continue;
-            }
-        }
-        if bytes.is_some() {
-            spans.push((start, end, callout));
-        }
-    }
+    let mut spans: Vec<_> = paragraph
+        .callouts
+        .iter()
+        .filter(|callout| callout.span_in(&paragraph.text).is_some())
+        .map(|callout| (callout.start, callout.end, callout))
+        .collect();
     spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     spans
 }

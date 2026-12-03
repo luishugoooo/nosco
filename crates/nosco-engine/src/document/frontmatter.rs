@@ -1,9 +1,9 @@
-use super::{ABSTRACT, REF_HEADING, Zone, page_text_for_identifiers};
+use super::{ABSTRACT, HEADER_SAMPLE_PAGES, REF_HEADING, Zone, page_text_for_identifiers};
 use crate::identifiers::*;
 use crate::metadata::strip_series_prefix;
 use crate::spans::compact;
 use crate::text::year;
-use nosco_models::{BibItem, Date, Header};
+use nosco_models::{BibItem, Date, Header, IdentifierCandidate, IdentifierKind, IdentifierOrigin};
 use nosco_pdf::LayoutDocument;
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
@@ -262,7 +262,7 @@ impl Frontmatter {
         let pages = layout
             .pages
             .iter()
-            .filter(|page| page.number <= 8)
+            .filter(|page| page.number <= HEADER_SAMPLE_PAGES)
             .map(|page| {
                 (
                     page.number,
@@ -837,97 +837,217 @@ fn embedded_dois(layout: &LayoutDocument) -> impl Iterator<Item = &str> + Clone 
         )
 }
 
+fn scan_identifiers(text: &str) -> impl Iterator<Item = (IdentifierKind, String)> + '_ {
+    use IdentifierKind::*;
+    split_dois(text)
+        .map(|id| (Doi, id))
+        .chain(isbns(text).map(|id| (Isbn, id)))
+        .chain(arxiv_ids(text).map(|id| (Arxiv, id)))
+        .chain(
+            PMID.captures_iter(text)
+                .map(|cap| (Pmid, cap[1].to_owned())),
+        )
+        .chain(
+            PMCID
+                .captures_iter(text)
+                .map(|cap| (Pmcid, cap[1].to_ascii_uppercase())),
+        )
+}
+
 pub(super) fn apply_identifiers(
     header: &mut Header,
     layout: &LayoutDocument,
     frontmatter: &Frontmatter,
     links: &[nosco_pdf::PdfLink],
     raw: &str,
-) {
+) -> Vec<IdentifierCandidate> {
+    use IdentifierKind::*;
+    use IdentifierOrigin::*;
     let metadata = &layout.metadata;
     let embedded = embedded_dois(layout);
+    let primary = frontmatter.primary();
+    let book = frontmatter.book_metadata.as_ref();
     let texts = || std::iter::once(raw).chain(frontmatter.ordered_text());
-    if let Some(book) = &frontmatter.book_metadata {
-        header.isbn = Some(book.isbn.clone());
-        header.doi = book.doi.clone().or_else(|| {
-            embedded
-                .clone()
-                .filter_map(doi)
-                .chain(
-                    links
-                        .iter()
-                        .filter(|link| link.page == book.copyright_page)
-                        .filter_map(|link| doi(&link.uri)),
-                )
-                .find(|id| is_isbn_doi(id))
-        });
-    } else {
-        header.doi = embedded
-            .clone()
-            .find_map(doi)
-            .or_else(|| {
-                let primary_links =
-                    links.partition_point(|link| Some(link.page) == frontmatter.primary());
-                article_doi_from_links(&links[..primary_links])
-                    .or_else(|| {
-                        doi(&[
-                            raw,
-                            frontmatter
-                                .primary()
-                                .map_or("", |page| frontmatter.text(page)),
-                        ]
-                        .join("\n\n"))
-                    })
-                    .or_else(|| article_doi_from_links(&links[primary_links..]))
-            })
-            .or_else(|| doi(&texts().collect::<Vec<_>>().join("\n\n")));
-        header.arxiv_id = header
-            .doi
-            .as_deref()
-            .and_then(arxiv)
-            .or_else(|| arxiv_from_links(links))
-            .or_else(|| {
-                metadata
-                    .arxiv
-                    .as_deref()
-                    .and_then(|id| arxiv(&format!("arXiv:{id}")))
-            })
-            .or_else(|| embedded.clone().find_map(arxiv))
-            .or_else(|| {
-                frontmatter
-                    .primary()
-                    .filter(|page| *page <= 3)
-                    .into_iter()
-                    .chain(1..=3)
-                    .filter(|page| !frontmatter.withdrawal_notices.contains(page))
-                    .find_map(|page| arxiv(frontmatter.text(page)))
+    let mut evidence = Vec::<IdentifierCandidate>::new();
+    let mut record = |kind, value: String, origin, page, rank| {
+        if let Some(candidate) = evidence.iter_mut().find(|candidate| {
+            candidate.kind == kind
+                && candidate.value.eq_ignore_ascii_case(&value)
+                && candidate.origin == origin
+                && candidate.page == page
+        }) {
+            candidate.rank = candidate.rank.max(rank);
+        } else {
+            evidence.push(IdentifierCandidate {
+                kind,
+                value,
+                origin,
+                page,
+                rank,
             });
-        header.pmid = texts().find_map(|text| capture(&PMID, text));
-        header.pmcid = texts()
-            .find_map(|text| capture(&PMCID, text))
-            .map(|value| value.to_ascii_uppercase());
-        let isbn_metadata = [xmp(layout, "prism:isbn"), metadata.isbn.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(|value| format!("ISBN {value}"));
-        let copyright_pages = frontmatter
-            .pages
+        }
+    };
+
+    for (index, key) in [
+        "prism:doi",
+        "pdfx:doi",
+        "crossmark:DOI",
+        "dc:identifier",
+        "prism:isbn",
+        "prism:pmid",
+        "prism:pmcid",
+        "pdfx:PMID",
+        "pdfx:PMCID",
+        "pdfx:arXiv",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for value in metadata.xmp.get(key).into_iter().flatten() {
+            let labeled = match key.split_once(':').map(|(_, key)| key) {
+                Some("isbn") => format!("ISBN {value}"),
+                Some("pmid" | "PMID") => format!("PMID:{value}"),
+                Some("arXiv") => format!("arXiv:{value}"),
+                _ => value.clone(),
+            };
+            for (kind, id) in scan_identifiers(&labeled) {
+                record(kind, id, Xmp, None, 340 - index as u16);
+            }
+        }
+    }
+    for (index, (prefix, value)) in [
+        ("", metadata.doi.as_deref()),
+        ("", metadata.subject.as_deref()),
+        ("", metadata.keywords.as_deref()),
+        ("", metadata.title.as_deref()),
+        ("ISBN ", metadata.isbn.as_deref()),
+        ("arXiv:", metadata.arxiv.as_deref()),
+        ("PMID:", metadata.pmid.as_deref()),
+        ("", metadata.pmcid.as_deref()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(value) = value {
+            for (kind, id) in scan_identifiers(&format!("{prefix}{value}")) {
+                record(kind, id, Info, None, 320 - index as u16);
+            }
+        }
+    }
+    for link in links {
+        let rank = if Some(link.page) == primary { 280 } else { 190 };
+        let single = std::slice::from_ref(link);
+        if let Some(id) = article_doi_from_links(single) {
+            let crossmark = link
+                .uri
+                .to_ascii_lowercase()
+                .contains("crossmark.crossref.org");
+            record(Doi, id, Link, Some(link.page), rank + u16::from(crossmark));
+        }
+        if let Some(id) = arxiv_from_links(single) {
+            record(Arxiv, id, Link, Some(link.page), rank + 100);
+        }
+        for (kind, id) in
+            scan_identifiers(&link.uri).filter(|(kind, _)| matches!(kind, Pmid | Pmcid | Isbn))
+        {
+            record(kind, id, Link, Some(link.page), rank);
+        }
+        if book.is_some_and(|book| book.copyright_page == link.page)
+            && let Some(id) = doi(&link.uri).filter(|id| is_isbn_doi(id))
+        {
+            record(Doi, id, Link, Some(link.page), 300);
+        }
+    }
+
+    for (kind, id) in scan_identifiers(raw) {
+        record(
+            kind,
+            id,
+            Frontmatter,
+            primary,
+            if matches!(kind, Doi | Isbn) { 251 } else { 260 },
+        );
+    }
+    for (page, text) in &frontmatter.pages {
+        if frontmatter.withdrawal_notices.contains(page) {
+            continue;
+        }
+        let is_primary = Some(*page) == primary;
+        let is_cover =
+            repository_cover(text) || book.is_some_and(|book| book.copyright_page == *page);
+        let copyright = COPYRIGHT_YEAR.is_match(text) || non_title_page(text);
+        let origin = if is_cover { Cover } else { Frontmatter };
+        for (kind, id) in scan_identifiers(text) {
+            let rank = match kind {
+                Isbn if copyright && id.len() == 13 => 329,
+                Isbn if copyright => 290,
+                Arxiv if *page > 3 => 100,
+                _ if is_primary => 250,
+                _ => 170,
+            };
+            record(kind, id, origin, Some(*page), rank);
+        }
+    }
+    if let Some(book) = book {
+        record(
+            Isbn,
+            book.isbn.clone(),
+            Cover,
+            Some(book.copyright_page),
+            500,
+        );
+        if let Some(id) = &book.doi {
+            record(Doi, id.clone(), Cover, Some(book.copyright_page), 500);
+        }
+    }
+    if let Some(page) = primary
+        && let Some((number, _)) = rfc_frontmatter(frontmatter.text(page))
+    {
+        record(
+            Doi,
+            format!("10.17487/RFC{number}"),
+            Frontmatter,
+            Some(page),
+            600,
+        );
+    }
+
+    // Favor a 13-digit ISBN when equally well supported, without mistaking
+    // copyright ISBNs for the article identifier or a chapter DOI for the book DOI.
+    for candidate in &mut evidence {
+        if candidate.kind == Isbn && candidate.value.len() == 13 {
+            if matches!(candidate.origin, Info | Xmp) {
+                candidate.rank += 20;
+            } else if candidate.rank <= 251 {
+                candidate.rank += 1;
+            }
+        }
+        if book.is_some()
+            && candidate.kind == Doi
+            && candidate.rank != 500
+            && !is_isbn_doi(&candidate.value)
+        {
+            candidate.rank = 0;
+        }
+    }
+    evidence.sort_by_key(|candidate| std::cmp::Reverse(candidate.rank));
+    let best = |kind| {
+        evidence
             .iter()
-            .filter(|(page, _)| !frontmatter.withdrawal_notices.contains(page))
-            .map(|(_, text)| text.as_str())
-            .filter(|text| COPYRIGHT_YEAR.is_match(text) || non_title_page(text))
-            .collect::<Vec<_>>();
-        let structured_isbn = isbn_metadata
-            .chain(embedded.clone().map(str::to_owned))
-            .collect::<Vec<_>>();
-        let structured = isbn(&structured_isbn.join("\n"));
-        let copyright = isbn(&copyright_pages.join("\n"));
-        header.isbn = structured
-            .filter(|value| {
-                value.len() == 13 || copyright.as_ref().is_none_or(|other| other.len() != 13)
-            })
-            .or(copyright)
-            .or_else(|| isbn(&texts().collect::<Vec<_>>().join("\n")));
+            .find(|candidate| candidate.kind == kind && candidate.rank > 0)
+            .map(|candidate| candidate.value.clone())
+    };
+    header.doi = best(Doi);
+    header.isbn = best(Isbn);
+    if book.is_none() {
+        header.arxiv_id = header.doi.as_deref().and_then(arxiv).or_else(|| {
+            evidence
+                .iter()
+                .find(|candidate| candidate.kind == Arxiv && candidate.rank > 100)
+                .map(|candidate| candidate.value.clone())
+        });
+        header.pmid = best(Pmid);
+        header.pmcid = best(Pmcid);
     }
     for (target, electronic, key) in [
         (&mut header.issn, false, "prism:issn"),
@@ -964,6 +1084,7 @@ pub(super) fn apply_identifiers(
             header.urls.push(url.to_owned());
         }
     }
+    evidence
 }
 
 // Report identifiers and total page counts are not journal pagination.
@@ -1124,77 +1245,105 @@ pub(super) fn header_publication_date(
     frontmatter: &Frontmatter,
     candidates: Vec<(u8, Date)>,
 ) -> Option<Date> {
-    select_publication_date(
+    let explicit = select_publication_date(
         candidates
             .iter()
             .filter(|(rank, _)| *rank > 1)
             .cloned()
             .collect(),
-    )
-    .or_else(|| {
-        copyright_date(
-            header
-                .copyright
-                .iter()
-                .map(String::as_str)
-                .chain(frontmatter.ordered_text()),
-        )
-    })
-    .or_else(|| frontmatter.ordered_text().find_map(jstor_source_date))
-    .or_else(|| select_publication_date(candidates))
-    .or_else(|| header.publication_date.clone())
-    .or_else(|| {
-        embedded_date(
-            layout,
-            &["prism:publicationDate", "prism:coverDate", "dc:date"],
-        )
-    })
-    .or_else(|| header.arxiv_id.as_deref().and_then(arxiv_date))
-    .or_else(|| {
-        [&header.meeting, &header.journal]
+    );
+    let date_from_lead = frontmatter.primary().and_then(|page| {
+        let text = frontmatter.text(page);
+        let end = text
+            .match_indices('\n')
+            .nth(24)
+            .map_or(text.len(), |(end, _)| end);
+        let dates = contextual_date_spans(text, 0..end)
             .into_iter()
-            .flatten()
-            .filter(|venue| plausible_venue(venue))
-            .find_map(|venue| {
-                let raw = YEAR
-                    .find_iter(venue)
-                    .find(|value| year(value.as_str()).is_some())?
-                    .as_str();
-                Some(Date {
-                    year: year(raw),
-                    raw: raw.to_owned(),
-                    ..Default::default()
-                })
+            .filter_map(|(rank, value)| {
+                if rank != 2 {
+                    return None;
+                }
+                let raw = YEAR.find(value)?.as_str();
+                Some((
+                    rank,
+                    Date {
+                        year: year(raw),
+                        raw: raw.into(),
+                        ..Default::default()
+                    },
+                ))
             })
-    })
-    .or_else(|| {
-        frontmatter
-            .nist_report_pages(header.doi.as_deref()?)
-            .find_map(|text| {
-                let raw = text.lines().take(30).map(str::trim).find(|line| {
-                    MONTH_YEAR_LINE
-                        .find(line)
-                        .is_some_and(|date| date.start() == 0)
-                })?;
-                let (month, raw_year) = raw.split_once(' ')?;
-                Some(Date {
-                    year: Some(year(raw_year)?),
-                    month: month
-                        .parse::<chrono::Month>()
-                        .ok()
-                        .map(|month| month.number_from_month() as u8),
-                    raw: raw.to_owned(),
-                    ..Default::default()
-                })
+            .collect();
+        select_publication_date(dates)
+    });
+    let copyright = copyright_date(
+        header
+            .copyright
+            .iter()
+            .map(String::as_str)
+            .chain(frontmatter.ordered_text()),
+    );
+    let archive_source = frontmatter.ordered_text().find_map(jstor_source_date);
+    let modeled = select_publication_date(candidates);
+    let publication_xmp = embedded_date(
+        layout,
+        &["prism:publicationDate", "prism:coverDate", "dc:date"],
+    );
+    let arxiv = header.arxiv_id.as_deref().and_then(arxiv_date);
+    let venue = [&header.meeting, &header.journal]
+        .into_iter()
+        .flatten()
+        .filter(|venue| plausible_venue(venue))
+        .find_map(|venue| {
+            let raw = YEAR
+                .find_iter(venue)
+                .find(|value| year(value.as_str()).is_some())?
+                .as_str();
+            Some(Date {
+                year: year(raw),
+                raw: raw.to_owned(),
+                ..Default::default()
             })
-    })
-    .or_else(|| {
-        // Creation dates describe the PDF file and are especially unreliable for archive copies.
-        if frontmatter.ordered_text().any(download_watermark) {
-            return None;
-        }
-        embedded_date(layout, &["xmp:CreateDate"])
-    })
+        });
+    let nist = header.doi.as_deref().and_then(|doi| {
+        frontmatter.nist_report_pages(doi).find_map(|text| {
+            let raw = text.lines().take(30).map(str::trim).find(|line| {
+                MONTH_YEAR_LINE
+                    .find(line)
+                    .is_some_and(|date| date.start() == 0)
+            })?;
+            let (month, raw_year) = raw.split_once(' ')?;
+            Some(Date {
+                year: Some(year(raw_year)?),
+                month: month
+                    .parse::<chrono::Month>()
+                    .ok()
+                    .map(|month| month.number_from_month() as u8),
+                raw: raw.to_owned(),
+                ..Default::default()
+            })
+        })
+    });
+    let creation = (!frontmatter.ordered_text().any(download_watermark))
+        .then(|| embedded_date(layout, &["xmp:CreateDate"]))
+        .flatten();
+    [
+        explicit,
+        date_from_lead,
+        copyright,
+        archive_source,
+        modeled,
+        header.publication_date.clone(),
+        publication_xmp,
+        arxiv,
+        venue,
+        nist,
+        creation,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
 }
 
 pub(super) fn copyright_date<'a>(texts: impl Iterator<Item = &'a str>) -> Option<Date> {

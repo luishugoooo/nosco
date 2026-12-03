@@ -12,3 +12,5 @@ quick-xml.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
+schemars.workspace = true
+nosco-models.workspace = true

@@ -1,8 +1,12 @@
-use std::{fmt, fs, path::{Path, PathBuf}};
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+};
 
 use nosco_crf::{CrfModel, DecodeScratch};
 use nosco_features::FeatureMatrix;
 use nosco_lexicon::Lexicon;
+use nosco_models::{Capabilities, Operation, OperationCapability, PackMode, SchemaVersion};
 use rayon::prelude::*;
 
 use crate::EngineError;
@@ -28,9 +32,17 @@ pub enum ModelKind {
 
 impl ModelKind {
     pub const ALL: [Self; 11] = [
-        Self::Date, Self::NameHeader, Self::NameCitation, Self::AffiliationAddress,
-        Self::Citation, Self::ReferenceSegmenter, Self::Header, Self::Segmentation,
-        Self::Fulltext, Self::Figure, Self::Table,
+        Self::Date,
+        Self::NameHeader,
+        Self::NameCitation,
+        Self::AffiliationAddress,
+        Self::Citation,
+        Self::ReferenceSegmenter,
+        Self::Header,
+        Self::Segmentation,
+        Self::Fulltext,
+        Self::Figure,
+        Self::Table,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -92,20 +104,37 @@ pub fn convert_grobid_home(
     output_dir: &Path,
 ) -> Result<ConversionReport, EngineError> {
     fs::create_dir_all(output_dir).map_err(|source| EngineError::Io {
-        path: output_dir.to_owned(), source,
+        path: output_dir.to_owned(),
+        source,
     })?;
     let (models, lexicon_bytes) = rayon::join(
         || {
-            ModelKind::ALL.par_iter().map(|&kind| {
-                let input = grobid_home.join(kind.wapiti_path());
-                let output = output_dir.join(kind.compact_path());
-                let input_bytes = file_size(&input)?;
-                let model = load_model(kind, &input)?;
-                model.save_gcrf(&output).map_err(|source| EngineError::Model {
-                    kind, path: output.clone(), source,
-                })?;
-                Ok(ModelConversionStat { kind, input_bytes, output_bytes: file_size(&output)? })
-            }).collect::<Result<Vec<_>, EngineError>>()
+            ModelKind::ALL
+                .par_iter()
+                .map(|&kind| {
+                    let input = grobid_home.join(kind.wapiti_path());
+                    let output = output_dir.join(kind.compact_path());
+                    let input_bytes = file_size(&input)?;
+                    let model =
+                        CrfModel::load_wapiti(&input).map_err(|source| EngineError::Model {
+                            kind,
+                            path: input.clone(),
+                            source,
+                        })?;
+                    model
+                        .save_gcrf(&output)
+                        .map_err(|source| EngineError::Model {
+                            kind,
+                            path: output.clone(),
+                            source,
+                        })?;
+                    Ok(ModelConversionStat {
+                        kind,
+                        input_bytes,
+                        output_bytes: file_size(&output)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, EngineError>>()
         },
         || {
             let output = output_dir.join(LEXICON_FILE);
@@ -117,21 +146,27 @@ pub fn convert_grobid_home(
     let lexicon_output_bytes = lexicon_bytes?;
     Ok(ConversionReport {
         total_input_bytes: models.iter().map(|stat| stat.input_bytes).sum(),
-        total_output_bytes: lexicon_output_bytes + models.iter().map(|stat| stat.output_bytes).sum::<u64>(),
+        total_output_bytes: lexicon_output_bytes
+            + models.iter().map(|stat| stat.output_bytes).sum::<u64>(),
         models,
         lexicon_output_bytes,
     })
 }
 
 fn file_size(path: &Path) -> Result<u64, EngineError> {
-    fs::metadata(path).map(|meta| meta.len()).map_err(|source| EngineError::Io {
-        path: path.to_owned(), source,
-    })
+    fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|source| EngineError::Io {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 fn load_model(kind: ModelKind, path: &Path) -> Result<CrfModel, EngineError> {
-    CrfModel::load_auto(path).map_err(|source| EngineError::Model {
-        kind, path: path.to_owned(), source,
+    CrfModel::load_gcrf(path).map_err(|source| EngineError::Model {
+        kind,
+        path: path.to_owned(),
+        source,
     })
 }
 
@@ -149,76 +184,186 @@ impl fmt::Debug for Engine {
     }
 }
 
+struct OperationAssets {
+    operation: Operation,
+    required: &'static [ModelKind],
+    optional: &'static [ModelKind],
+}
+
+use ModelKind::*;
+
+const OPERATIONS: &[OperationAssets] = &[
+    OperationAssets {
+        operation: Operation::Inspect,
+        required: &[],
+        optional: &[],
+    },
+    OperationAssets {
+        operation: Operation::Header,
+        required: &[Segmentation, Header, NameHeader, AffiliationAddress, Date],
+        optional: &[Citation, NameCitation],
+    },
+    OperationAssets {
+        operation: Operation::Fulltext,
+        required: &[
+            Segmentation,
+            Header,
+            NameHeader,
+            NameCitation,
+            AffiliationAddress,
+            Date,
+            ReferenceSegmenter,
+            Citation,
+            Fulltext,
+            Figure,
+            Table,
+        ],
+        optional: &[],
+    },
+    OperationAssets {
+        operation: Operation::References,
+        required: &[
+            Segmentation,
+            ReferenceSegmenter,
+            Citation,
+            NameCitation,
+            Date,
+        ],
+        optional: &[],
+    },
+    OperationAssets {
+        operation: Operation::ParseCitation,
+        required: &[Citation, NameCitation, Date],
+        optional: &[],
+    },
+];
+
+/// Reports compact-pack asset presence without loading any model.
+pub fn capabilities(models_home: Option<&Path>) -> Capabilities {
+    let present = |name: &str| models_home.is_some_and(|home| home.join(name).is_file());
+    let pack_mode = if present(LEXICON_FILE)
+        || ModelKind::ALL
+            .iter()
+            .any(|kind| models_home.is_some_and(|home| home.join(kind.compact_path()).is_file()))
+    {
+        PackMode::Compact
+    } else if models_home.is_some_and(|home| {
+        ModelKind::ALL
+            .iter()
+            .any(|kind| home.join(kind.wapiti_path()).is_file())
+    }) {
+        PackMode::RawGrobid
+    } else {
+        PackMode::Missing
+    };
+    let assets = |models: &[ModelKind]| {
+        models
+            .iter()
+            .map(|kind| format!("{kind}.gcrf"))
+            .collect::<Vec<_>>()
+    };
+    let operations = OPERATIONS
+        .iter()
+        .map(|entry| {
+            let mut required_assets = assets(entry.required);
+            if !entry.required.is_empty() {
+                required_assets.insert(0, LEXICON_FILE.into());
+            }
+            let optional_assets = assets(entry.optional);
+            let missing = |assets: &[String]| {
+                assets
+                    .iter()
+                    .filter(|name| !present(name))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let missing_assets = missing(&required_assets);
+            let missing_optional_assets = missing(&optional_assets);
+            OperationCapability {
+                operation: entry.operation,
+                available: missing_assets.is_empty(),
+                required_assets,
+                optional_assets,
+                missing_assets,
+                missing_optional_assets,
+            }
+        })
+        .collect();
+    Capabilities {
+        schema_version: SchemaVersion,
+        version: env!("CARGO_PKG_VERSION").into(),
+        models_home: models_home.map(Path::to_owned),
+        pack_mode,
+        operations,
+    }
+}
+
 impl Engine {
-    /// Opens a compact pack or a raw GROBID home.
+    /// Opens a compact pack for full-document processing. Use setup to convert raw GROBID assets.
     pub fn load(assets_dir: &Path) -> Result<Self, EngineError> {
-        let compact = assets_dir.join(LEXICON_FILE).exists()
-            || ModelKind::ALL
-                .iter()
-                .any(|kind| assets_dir.join(kind.compact_path()).exists());
-        Self::load_assets(assets_dir, compact, false)
+        Self::load_for_operation(assets_dir, Operation::Fulltext)
     }
 
-    pub fn load_from_grobid_home(grobid_home: &Path) -> Result<Self, EngineError> {
-        Self::load_assets(grobid_home, false, false)
-    }
-
-    /// Loads the models required to extract headers. Venue parsing is optional.
     pub fn load_for_header(assets_dir: &Path) -> Result<Self, EngineError> {
-        let compact = assets_dir.join(LEXICON_FILE).exists()
-            || assets_dir.join(ModelKind::Header.compact_path()).exists();
-        Self::load_assets(assets_dir, compact, true)
+        Self::load_for_operation(assets_dir, Operation::Header)
     }
 
-    fn load_assets(dir: &Path, compact: bool, header_only: bool) -> Result<Self, EngineError> {
+    pub fn load_for_operation(
+        assets_dir: &Path,
+        operation: Operation,
+    ) -> Result<Self, EngineError> {
+        let entry = OPERATIONS
+            .iter()
+            .find(|entry| entry.operation == operation)
+            .expect("every operation has an asset specification");
+        if operation == Operation::Inspect {
+            return Ok(Self {
+                models: (0..ModelKind::ALL.len()).map(|_| None).collect(),
+                lexicon: Lexicon::empty(),
+            });
+        }
+        Self::load_assets(assets_dir, entry.required, entry.optional)
+    }
+
+    pub fn load_for_model(assets_dir: &Path, kind: ModelKind) -> Result<Self, EngineError> {
+        Self::load_assets(assets_dir, &[kind], &[])
+    }
+
+    fn load_assets(
+        dir: &Path,
+        required: &[ModelKind],
+        optional: &[ModelKind],
+    ) -> Result<Self, EngineError> {
         let (models, lexicon) = rayon::join(
             || {
                 ModelKind::ALL
                     .par_iter()
                     .map(|&kind| {
-                        let relative = if compact {
-                            kind.compact_path()
+                        let path = dir.join(kind.compact_path());
+                        if required.contains(&kind) || (optional.contains(&kind) && path.is_file())
+                        {
+                            load_model(kind, &path).map(Some)
                         } else {
-                            kind.wapiti_path()
-                        };
-                        let path = dir.join(relative);
-                        if header_only
-                            && matches!(
-                                kind,
-                                ModelKind::ReferenceSegmenter
-                                    | ModelKind::Fulltext
-                                    | ModelKind::Figure
-                                    | ModelKind::Table
-                            )
-                        {
-                            return Ok(None);
+                            Ok(None)
                         }
-                        if header_only
-                            && matches!(kind, ModelKind::Citation | ModelKind::NameCitation)
-                            && !path.exists()
-                        {
-                            return Ok(None);
-                        }
-                        load_model(kind, &path).map(Some)
                     })
                     .collect::<Result<Vec<_>, _>>()
             },
-            || if compact {
-                Lexicon::load_glex(&dir.join(LEXICON_FILE))
-            } else {
-                Lexicon::load_from_grobid_home(dir)
-            },
+            || Lexicon::load_glex(&dir.join(LEXICON_FILE)),
         );
-        Ok(Self { models: models?, lexicon: lexicon? })
+        Ok(Self {
+            models: models?,
+            lexicon: lexicon?,
+        })
     }
 
     pub fn lexicon(&self) -> &Lexicon {
         &self.lexicon
     }
 
-    pub fn model(&self, kind: ModelKind) -> &CrfModel {
+    pub fn model(&self, kind: ModelKind) -> Result<&CrfModel, EngineError> {
         self.model_if_loaded(kind)
-            .expect("requested model was not loaded")
+            .ok_or(EngineError::MissingModel(kind))
     }
 
     pub(crate) fn model_if_loaded(&self, kind: ModelKind) -> Option<&CrfModel> {
@@ -231,12 +376,53 @@ impl Engine {
         features: &FeatureMatrix,
         scratch: &mut DecodeScratch,
     ) -> Result<Vec<&str>, EngineError> {
-        let model = self
-            .model_if_loaded(kind)
-            .ok_or(EngineError::MissingModel(kind))?;
+        let model = self.model(kind)?;
         let ids = model
             .tag(features.as_rows(), scratch)
             .map_err(|source| EngineError::Decode { kind, source })?;
         Ok(ids.into_iter().map(|id| model.label_name(id)).collect())
     }
+}
+
+#[test]
+fn reports_and_loads_only_citation_assets_for_parse_citation() {
+    // All tokens get the same label, which exercises the date subcascade.
+    const DATE_FIELD: &str = "#mdl#2#0\n#rdr#1/0/0\n6:u:test,\n#qrk#1\n6:<date>,\n#qrk#0\n";
+    const YEAR_FIELD: &str = "#mdl#2#0\n#rdr#1/0/0\n6:u:test,\n#qrk#1\n6:<year>,\n#qrk#0\n";
+    let home = std::env::temp_dir().join(format!("nosco-citation-pack-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let lexicon = Lexicon::empty();
+    lexicon.save_glex(&home.join(LEXICON_FILE)).unwrap();
+    for (kind, wapiti) in [
+        (Citation, DATE_FIELD),
+        (NameCitation, DATE_FIELD),
+        (Date, YEAR_FIELD),
+    ] {
+        CrfModel::from_wapiti_reader(wapiti.as_bytes())
+            .unwrap()
+            .save_gcrf(home.join(kind.compact_path()))
+            .unwrap();
+    }
+    let report = capabilities(Some(&home));
+    let engine = Engine::load_for_operation(&home, Operation::ParseCitation);
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(report.pack_mode, PackMode::Compact);
+    assert_eq!(
+        report
+            .operations
+            .iter()
+            .filter(|op| op.available)
+            .map(|op| op.operation)
+            .collect::<Vec<_>>(),
+        [Operation::Inspect, Operation::ParseCitation]
+    );
+    let engine = engine.unwrap();
+    assert!(matches!(
+        engine.model(Header),
+        Err(EngineError::MissingModel(Header))
+    ));
+    assert_eq!(
+        engine.parse_citation("2020").unwrap().date.unwrap().year,
+        Some(2020)
+    );
 }

@@ -1,3 +1,5 @@
+use crate::CalloutMatch;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 fn is_false(value: &bool) -> bool {
@@ -5,7 +7,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// A bounding box in PDF page coordinates. GROBID page numbers are one-based.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct BBox {
     pub page: usize,
@@ -16,7 +18,7 @@ pub struct BBox {
 }
 
 /// An extracted date with optional normalized components and its original text.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Date {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -29,7 +31,7 @@ pub struct Date {
     pub raw: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Person {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,7 +60,7 @@ pub struct Person {
     pub corresp: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Address {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,7 +79,7 @@ pub struct Address {
     pub country_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Affiliation {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,9 +99,10 @@ pub struct Affiliation {
 }
 
 /// Bibliographic and descriptive metadata for a document.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Header {
+    pub schema_version: crate::SchemaVersion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -159,9 +162,11 @@ pub struct Header {
 }
 
 /// A bibliographic reference.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(rename = "Citation")]
 pub struct BibItem {
+    pub schema_version: crate::SchemaVersion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,7 +223,7 @@ pub struct BibItem {
     pub bboxes: Vec<BBox>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum CalloutKind {
     #[default]
     Bibr,
@@ -230,23 +235,32 @@ pub enum CalloutKind {
 
 /// An inline reference within a paragraph.
 ///
-/// Offsets are end-exclusive UTF-8 byte offsets. Unicode character offsets are
-/// also accepted when they reproduce the supplied callout text.
+/// Offsets are end-exclusive UTF-8 byte offsets into the paragraph text.
 /// TEI serialization skips invalid spans and resolves overlaps by earliest
 /// start, then longest span.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Callout {
     pub kind: CalloutKind,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
-    pub char_start: usize,
-    pub char_end: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_id: Option<String>,
+    pub start: usize,
+    pub end: usize,
+    pub target_ids: Vec<String>,
+    pub target_match: CalloutMatch,
+    /// One match group per printed work, in citation order. Empty groups are unresolved.
+    pub target_groups: Vec<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl Callout {
+    pub fn span_in<'a>(&self, paragraph: &'a str) -> Option<&'a str> {
+        paragraph
+            .get(self.start..self.end)
+            .filter(|text| !text.is_empty() && *text == self.text)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Paragraph {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -257,7 +271,7 @@ pub struct Paragraph {
     pub bboxes: Vec<BBox>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Formula {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,7 +284,7 @@ pub struct Formula {
     pub bboxes: Vec<BBox>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ListItem {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,7 +293,7 @@ pub struct ListItem {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum BodyElement {
     Paragraph(Paragraph),
     Formula(Formula),
@@ -293,7 +307,7 @@ impl Default for BodyElement {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Section {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,7 +320,7 @@ pub struct Section {
     pub subsections: Vec<Section>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Figure {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,7 +337,7 @@ pub struct Figure {
     pub bboxes: Vec<BBox>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct TableCell {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -334,14 +348,14 @@ pub struct TableCell {
     pub is_header: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct TableRow {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<TableCell>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Table {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +376,7 @@ pub struct Table {
     pub bboxes: Vec<BBox>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Footnote {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -376,9 +390,10 @@ pub struct Footnote {
 }
 
 /// A structured scholarly document.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Document {
+    pub schema_version: crate::SchemaVersion,
     pub header: Header,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub body: Vec<Section>,
@@ -394,7 +409,8 @@ pub struct Document {
     pub acknowledgements: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub annexes: Vec<Section>,
-    pub page_count: usize,
+    #[serde(flatten)]
+    pub extraction: crate::ExtractionSummary,
 }
 
 impl BBox {

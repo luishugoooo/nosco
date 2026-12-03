@@ -7,6 +7,5 @@ description = "Pure-Rust Wapiti-compatible linear-chain CRF engine with compact 
 
 [dependencies]
 flate2.workspace = true
-memmap2.workspace = true
 thiserror.workspace = true
 xxhash-rust.workspace = true

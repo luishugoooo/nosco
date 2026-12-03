@@ -161,8 +161,14 @@ fn round_trips_json_and_omits_empty_fields() {
         serde_json::from_str::<Document>("{}").unwrap(),
         Document::default()
     );
-    assert_eq!(Header::default().to_json().unwrap(), "{}");
-    assert_eq!(BibItem::default().to_json().unwrap(), "{}");
+    assert_eq!(
+        Header::default().to_json().unwrap(),
+        r#"{"schema_version":2}"#
+    );
+    assert_eq!(
+        BibItem::default().to_json().unwrap(),
+        r#"{"schema_version":2}"#
+    );
 }
 
 fn callout(
@@ -175,9 +181,10 @@ fn callout(
     Callout {
         kind,
         text: text.into(),
-        target_id: target.map(str::to_owned),
-        char_start: start,
-        char_end: end,
+        start,
+        end,
+        target_ids: target.into_iter().map(str::to_owned).collect(),
+        ..Default::default()
     }
 }
 
@@ -199,13 +206,16 @@ fn paragraph_xml(paragraph: &Paragraph, pretty: bool) -> String {
 }
 
 #[test]
-fn injects_inline_callouts_with_unicode_byte_and_character_offsets() {
+fn injects_inline_callouts_with_unicode_byte_offsets() {
     let paragraph = Paragraph {
         text: "é[α]&文²🙂".into(),
         callouts: vec![
-            callout(CalloutKind::Footnote, "²", Some("foot_1"), 6, 7),
-            callout(CalloutKind::Bibr, "[α]", Some("#b0"), 2, 6),
-            callout(CalloutKind::Figure, "文", Some("fig_1"), 5, 6),
+            callout(CalloutKind::Footnote, "²", Some("foot_1"), 10, 12),
+            Callout {
+                target_ids: vec!["#b0".into(), "b1".into()],
+                ..callout(CalloutKind::Bibr, "[α]", None, 2, 6)
+            },
+            callout(CalloutKind::Figure, "文", Some("fig_1"), 7, 10),
             callout(CalloutKind::Formula, "🙂", None, 12, 16),
         ],
         ..Paragraph::default()
@@ -213,7 +223,7 @@ fn injects_inline_callouts_with_unicode_byte_and_character_offsets() {
     for pretty in [false, true] {
         let result = paragraph_xml(&paragraph, pretty);
         assert!(result.contains(
-            "<p>é<ref type=\"bibr\" target=\"#b0\">[α]</ref>&amp;<ref type=\"figure\" target=\"#fig_1\">文</ref><ref type=\"foot\" target=\"#foot_1\">²</ref><ref type=\"formula\">🙂</ref></p>"
+            "<p>é<ref type=\"bibr\" target=\"#b0 #b1\">[α]</ref>&amp;<ref type=\"figure\" target=\"#fig_1\">文</ref><ref type=\"foot\" target=\"#foot_1\">²</ref><ref type=\"formula\">🙂</ref></p>"
         ), "{result}");
     }
 }
@@ -386,6 +396,7 @@ fn example_document() -> Document {
         height: 40.0,
     };
     Document {
+        schema_version: crate::SchemaVersion,
         header: Header {
             title: Some("A & B < C".into()),
             authors: vec![Person {
@@ -530,7 +541,10 @@ fn example_document() -> Document {
             title: Some("Supplement".into()),
             ..Section::default()
         }],
-        page_count: 3,
+        extraction: crate::ExtractionSummary {
+            physical_page_count: 3,
+            ..Default::default()
+        },
     }
 }
 

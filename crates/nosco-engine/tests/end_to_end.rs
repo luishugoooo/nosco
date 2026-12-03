@@ -70,7 +70,9 @@ fn end_to_end_conversion_raw_parsers_and_real_pdfs() {
 
     // 4. Affiliation parser
     let affs = engine
-        .parse_affiliations("Department of Computer Science, Stanford University, Stanford, CA, USA")
+        .parse_affiliations(
+            "Department of Computer Science, Stanford University, Stanford, CA, USA",
+        )
         .expect("parse affiliations");
     assert!(!affs.is_empty(), "affs={affs:?}");
     assert!(
@@ -123,7 +125,7 @@ fn end_to_end_conversion_raw_parsers_and_real_pdfs() {
             let dt = tp.elapsed().as_millis();
             eprintln!(
                 "{pdf_name}: {dt}ms | pages={} | title={:?} | authors={} | affs={} | sections={} | refs={} | figs={} | tabs={}",
-                doc.page_count,
+                doc.extraction.physical_page_count,
                 doc.header.title,
                 doc.header.authors.len(),
                 doc.header.affiliations.len(),
@@ -132,7 +134,7 @@ fn end_to_end_conversion_raw_parsers_and_real_pdfs() {
                 doc.figures.len(),
                 doc.tables.len(),
             );
-            assert!(doc.page_count > 0);
+            assert!(doc.extraction.physical_page_count > 0);
             assert!(
                 doc.header.title.as_deref().is_some_and(|t| t.len() > 8),
                 "{pdf_name}: missing title, header={:?}",
@@ -143,10 +145,7 @@ fn end_to_end_conversion_raw_parsers_and_real_pdfs() {
                 "{pdf_name}: missing authors, header={:?}",
                 doc.header
             );
-            assert!(
-                !doc.references.is_empty(),
-                "{pdf_name}: missing references"
-            );
+            assert!(!doc.references.is_empty(), "{pdf_name}: missing references");
 
             let tei = doc.to_tei_xml(&TeiOptions::default()).expect("tei xml");
             assert!(tei.contains("<TEI "));
