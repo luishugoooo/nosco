@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-crf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "thiserror",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "nosco-crf",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-features"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nosco-crf",
  "nosco-lexicon",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-lexicon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quick-xml",
  "regex",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-models"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quick-xml",
  "schemars",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "nosco-pdf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "lopdf",
