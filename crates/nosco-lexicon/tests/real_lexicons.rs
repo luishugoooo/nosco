@@ -7,7 +7,9 @@ use nosco_lexicon::{Lexicon, tokenizer::tokenize};
 fn reference_home() -> Option<PathBuf> {
     std::env::var_os("GROBID_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("NOSCO_GROBID_REF").map(|p| PathBuf::from(p).join("grobid-home")))
+        .or_else(|| {
+            std::env::var_os("NOSCO_GROBID_REF").map(|p| PathBuf::from(p).join("grobid-home"))
+        })
 }
 
 type Lookup = fn(&Lexicon, &[&str]) -> Vec<(usize, usize)>;
@@ -78,7 +80,9 @@ fn real_lexicons_roundtrip_and_cache_startup() {
     assert_send_sync::<Lexicon>();
 
     let Some(home) = reference_home().filter(|p| p.is_dir()) else {
-        eprintln!("Skipping real gazetteer test because GROBID_HOME / NOSCO_GROBID_REF is unset or absent");
+        eprintln!(
+            "Skipping real gazetteer test because GROBID_HOME / NOSCO_GROBID_REF is unset or absent"
+        );
         return;
     };
 

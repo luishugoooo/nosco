@@ -4,6 +4,7 @@ use std::{
 };
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
+use rayon::prelude::*;
 
 use crate::{
     BoundingBox, GraphicKind, GraphicObject, LayoutDocument, PageInfo, PdfError, PdfLink,
@@ -194,168 +195,76 @@ pub(crate) fn extract(
         },
         ..LayoutDocument::default()
     };
-    let mut interpreter = Interpreter {
-        doc,
-        fonts: Vec::new(),
-        font_ids: HashMap::new(),
-        glyphs: Vec::new(),
-        graphics: Vec::new(),
-        active_forms: Vec::new(),
-        remaining: CONTENT_LIMIT,
-    };
     let mut page_numbers: HashMap<ObjectId, usize> = HashMap::new();
     let mut pages = doc.page_iter();
-    for (page, id) in pages
+    let selected_pages: Vec<(usize, ObjectId)> = pages
         .by_ref()
         .take(options.max_pages.unwrap_or(usize::MAX))
         .enumerate()
-    {
-        let page = page + 1;
+        .map(|(idx, id)| (idx + 1, id))
+        .collect();
+    for &(page, id) in &selected_pages {
         page_numbers.insert(id, page);
-        let error = |message| PdfError::Page { page, message };
-        let links_start = output.links.len();
-        let mut info = PageInfo {
-            number: page,
-            extraction_status: nosco_models::ExtractionStatus::Complete,
-            error: None,
-            width: 0.0,
-            height: 0.0,
-            main_area: BoundingBox::new(page, 0.0, 0.0, 0.0, 0.0),
-            block_range: output.blocks.len()..output.blocks.len(),
-            line_range: output.lines.len()..output.lines.len(),
-            token_range: output.tokens.len()..output.tokens.len(),
-        };
-        let result = (|| -> Result<(), PdfError> {
-            let node = doc
-                .get_dictionary(id)
-                .map_err(|cause| error(cause.to_string()))?;
-            if node.get_type().ok() != Some(b"Page") {
-                return Err(error("invalid page dictionary type".into()));
-            }
-            let rectangle = |key: &[u8]| {
-                let array = inherited(doc, node, key)?.as_array().ok()?;
-                let [x0, y0, x1, y1] = numbers(array)?;
-                Some(BoundingBox::new(
-                    page,
-                    x0.min(x1),
-                    y0.min(y1),
-                    (x1 - x0).abs(),
-                    (y1 - y0).abs(),
-                ))
-            };
-            let media = rectangle(b"MediaBox");
-            let crop = match (media, rectangle(b"CropBox")) {
-                (Some(media), Some(crop)) => media.intersection(&crop, false).or(Some(media)),
-                (media, crop) => crop.or(media),
-            }
-            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-            .ok_or_else(|| error("missing or empty page box".into()))?;
-            let rotate = inherited(doc, node, b"Rotate")
-                .and_then(|obj| obj.as_i64().ok())
-                .unwrap_or(0)
-                .rem_euclid(360);
-            let unit = entry(doc, node, b"UserUnit")
-                .and_then(number)
-                .filter(|&value| value > 0.0 && value <= 75000.0)
-                .unwrap_or(1.0);
-            let transform = Matrix::scale(unit, unit).then(match rotate {
-                90 => Matrix([0.0, 1.0, 1.0, 0.0, -crop.y, -crop.x]),
-                180 => Matrix([-1.0, 0.0, 0.0, 1.0, crop.x2(), -crop.y]),
-                270 => Matrix([0.0, -1.0, -1.0, 0.0, crop.y2(), crop.x2()]),
-                _ => Matrix([1.0, 0.0, 0.0, -1.0, -crop.x, crop.y2()]),
-            });
-            let (width, height) = if matches!(rotate, 90 | 270) {
-                (crop.height * unit, crop.width * unit)
-            } else {
-                (crop.width * unit, crop.height * unit)
-            };
-            let page_box = BoundingBox::new(page, 0.0, 0.0, width, height);
-            info.width = width;
-            info.height = height;
-            info.main_area = page_box;
-            extract_page_links(doc, node, page, transform, &mut output.links);
-            let resources = inherited(doc, node, b"Resources").and_then(|obj| obj.as_dict().ok());
-            interpreter.remaining = CONTENT_LIMIT;
-            if let Ok(contents) = node.get(b"Contents") {
-                let contents = resolve(doc, contents)
-                    .ok_or_else(|| error("unresolved page contents".into()))?;
-                let data: Cow<'_, [u8]> = if let Ok(array) = contents.as_array() {
-                    let mut data = Vec::new();
-                    for object in array {
-                        let stream = resolve(doc, object)
-                            .and_then(|object| object.as_stream().ok())
-                            .ok_or_else(|| error("invalid page content stream".into()))?;
-                        let bytes =
-                            stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?;
-                        if bytes.len() >= CONTENT_LIMIT.saturating_sub(data.len()) {
-                            return Err(error("page content exceeds decode limit".into()));
-                        }
-                        data.extend_from_slice(&bytes);
-                        data.push(b'\n');
-                    }
-                    Cow::Owned(data)
-                } else if let Ok(stream) = contents.as_stream() {
-                    stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?
-                } else if matches!(contents, Object::Null) {
-                    Cow::Borrowed(&[])
-                } else {
-                    return Err(error("invalid page contents".into()));
-                };
-                interpreter
-                    .run(
-                        &data,
-                        resources,
-                        State {
-                            ctm: transform,
-                            clip: page_box,
-                            ..State::default()
-                        },
-                    )
-                    .map_err(error)?;
-            }
-            let orcid_boxes: Vec<BoundingBox> = output.links[links_start..]
-                .iter()
-                .filter(|l| l.uri.to_ascii_lowercase().contains("orcid.org/"))
-                .map(|l| l.bbox)
-                .collect();
-            if !orcid_boxes.is_empty() {
-                interpreter.glyphs.retain(|g| {
-                    let text = g.text.as_str();
-                    if text.is_empty() || !text.chars().all(|c| matches!(c, ']' | '[')) {
-                        return true;
-                    }
-                    let cx = g.bbox.x + g.bbox.width / 2.0;
-                    let cy = g.bbox.y + g.bbox.height / 2.0;
-                    !orcid_boxes.iter().any(|b| {
-                        cx >= b.x - 2.0
-                            && cx <= b.x2() + 2.0
-                            && cy >= b.y - 2.0
-                            && cy <= b.y2() + 2.0
-                    })
-                });
-            }
-            layout::append_page(
-                &mut output,
-                &mut info,
-                &mut interpreter.glyphs,
-                &interpreter.fonts,
-                &interpreter.graphics,
-            );
-            output.graphics.append(&mut interpreter.graphics);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            info.extraction_status = nosco_models::ExtractionStatus::Failed;
-            info.error = Some(match error {
-                PdfError::Page { message, .. } => message,
-                other => other.to_string(),
-            });
-            interpreter.glyphs.clear();
-            interpreter.graphics.clear();
-            interpreter.active_forms.clear();
-            output.links.truncate(links_start);
+    }
+
+    if selected_pages.len() <= 1 {
+        let mut interpreter = Interpreter::new(doc);
+        for &(page, id) in &selected_pages {
+            extract_single_page(doc, &mut interpreter, page, id, &mut output);
         }
-        output.pages.push(info);
+    } else {
+        let extracted: Vec<LayoutDocument> = selected_pages
+            .par_iter()
+            .map_init(
+                || Interpreter::new(doc),
+                |interpreter, &(page, id)| {
+                    let mut page_doc = LayoutDocument::default();
+                    extract_single_page(doc, interpreter, page, id, &mut page_doc);
+                    page_doc
+                },
+            )
+            .collect();
+        let total_blocks: usize = extracted.iter().map(|d| d.blocks.len()).sum();
+        let total_lines: usize = extracted.iter().map(|d| d.lines.len()).sum();
+        let total_tokens: usize = extracted.iter().map(|d| d.tokens.len()).sum();
+        let total_graphics: usize = extracted.iter().map(|d| d.graphics.len()).sum();
+        let total_links: usize = extracted.iter().map(|d| d.links.len()).sum();
+        output.pages.reserve(extracted.len());
+        output.blocks.reserve(total_blocks);
+        output.lines.reserve(total_lines);
+        output.tokens.reserve(total_tokens);
+        output.graphics.reserve(total_graphics);
+        output.links.reserve(total_links);
+        for mut page_doc in extracted {
+            let b_off = output.blocks.len();
+            let l_off = output.lines.len();
+            let t_off = output.tokens.len();
+            for mut info in page_doc.pages {
+                info.block_range = (info.block_range.start + b_off)..(info.block_range.end + b_off);
+                info.line_range = (info.line_range.start + l_off)..(info.line_range.end + l_off);
+                info.token_range = (info.token_range.start + t_off)..(info.token_range.end + t_off);
+                output.pages.push(info);
+            }
+            for mut block in page_doc.blocks {
+                block.block_idx += b_off;
+                block.line_range = (block.line_range.start + l_off)..(block.line_range.end + l_off);
+                block.token_range =
+                    (block.token_range.start + t_off)..(block.token_range.end + t_off);
+                output.blocks.push(block);
+            }
+            for mut line in page_doc.lines {
+                line.block_idx += b_off;
+                line.token_range = (line.token_range.start + t_off)..(line.token_range.end + t_off);
+                output.lines.push(line);
+            }
+            for mut token in page_doc.tokens {
+                token.block_idx += b_off;
+                token.line_idx += l_off;
+                output.tokens.push(token);
+            }
+            output.graphics.append(&mut page_doc.graphics);
+            output.links.append(&mut page_doc.links);
+        }
     }
     output.physical_page_count = output.pages.len() + pages.count();
     output.metadata.page_labels =
@@ -364,6 +273,156 @@ pub(crate) fn extract(
         extract_outlines(doc, &page_numbers, &mut output.outlines);
     }
     Ok(output)
+}
+
+fn extract_single_page<'a>(
+    doc: &'a Document,
+    interpreter: &mut Interpreter<'a>,
+    page: usize,
+    id: ObjectId,
+    output: &mut LayoutDocument,
+) {
+    let error = |message| PdfError::Page { page, message };
+    let links_start = output.links.len();
+    let mut info = PageInfo {
+        number: page,
+        extraction_status: nosco_models::ExtractionStatus::Complete,
+        error: None,
+        width: 0.0,
+        height: 0.0,
+        main_area: BoundingBox::new(page, 0.0, 0.0, 0.0, 0.0),
+        block_range: output.blocks.len()..output.blocks.len(),
+        line_range: output.lines.len()..output.lines.len(),
+        token_range: output.tokens.len()..output.tokens.len(),
+    };
+    let result = (|| -> Result<(), PdfError> {
+        let node = doc
+            .get_dictionary(id)
+            .map_err(|cause| error(cause.to_string()))?;
+        if node.get_type().ok() != Some(b"Page") {
+            return Err(error("invalid page dictionary type".into()));
+        }
+        let rectangle = |key: &[u8]| {
+            let array = inherited(doc, node, key)?.as_array().ok()?;
+            let [x0, y0, x1, y1] = numbers(array)?;
+            Some(BoundingBox::new(
+                page,
+                x0.min(x1),
+                y0.min(y1),
+                (x1 - x0).abs(),
+                (y1 - y0).abs(),
+            ))
+        };
+        let media = rectangle(b"MediaBox");
+        let crop = match (media, rectangle(b"CropBox")) {
+            (Some(media), Some(crop)) => media.intersection(&crop, false).or(Some(media)),
+            (media, crop) => crop.or(media),
+        }
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+        .ok_or_else(|| error("missing or empty page box".into()))?;
+        let rotate = inherited(doc, node, b"Rotate")
+            .and_then(|obj| obj.as_i64().ok())
+            .unwrap_or(0)
+            .rem_euclid(360);
+        let unit = entry(doc, node, b"UserUnit")
+            .and_then(number)
+            .filter(|&value| value > 0.0 && value <= 75000.0)
+            .unwrap_or(1.0);
+        let transform = Matrix::scale(unit, unit).then(match rotate {
+            90 => Matrix([0.0, 1.0, 1.0, 0.0, -crop.y, -crop.x]),
+            180 => Matrix([-1.0, 0.0, 0.0, 1.0, crop.x2(), -crop.y]),
+            270 => Matrix([0.0, -1.0, -1.0, 0.0, crop.y2(), crop.x2()]),
+            _ => Matrix([1.0, 0.0, 0.0, -1.0, -crop.x, crop.y2()]),
+        });
+        let (width, height) = if matches!(rotate, 90 | 270) {
+            (crop.height * unit, crop.width * unit)
+        } else {
+            (crop.width * unit, crop.height * unit)
+        };
+        let page_box = BoundingBox::new(page, 0.0, 0.0, width, height);
+        info.width = width;
+        info.height = height;
+        info.main_area = page_box;
+        extract_page_links(doc, node, page, transform, &mut output.links);
+        let resources = inherited(doc, node, b"Resources").and_then(|obj| obj.as_dict().ok());
+        interpreter.remaining = CONTENT_LIMIT;
+        if let Ok(contents) = node.get(b"Contents") {
+            let contents =
+                resolve(doc, contents).ok_or_else(|| error("unresolved page contents".into()))?;
+            let data: Cow<'_, [u8]> = if let Ok(array) = contents.as_array() {
+                let mut data = Vec::new();
+                for object in array {
+                    let stream = resolve(doc, object)
+                        .and_then(|object| object.as_stream().ok())
+                        .ok_or_else(|| error("invalid page content stream".into()))?;
+                    let bytes =
+                        stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?;
+                    if bytes.len() >= CONTENT_LIMIT.saturating_sub(data.len()) {
+                        return Err(error("page content exceeds decode limit".into()));
+                    }
+                    data.extend_from_slice(&bytes);
+                    data.push(b'\n');
+                }
+                Cow::Owned(data)
+            } else if let Ok(stream) = contents.as_stream() {
+                stream_bytes(doc, stream).map_err(|cause| error(cause.to_string()))?
+            } else if matches!(contents, Object::Null) {
+                Cow::Borrowed(&[])
+            } else {
+                return Err(error("invalid page contents".into()));
+            };
+            interpreter
+                .run(
+                    &data,
+                    resources,
+                    State {
+                        ctm: transform,
+                        clip: page_box,
+                        ..State::default()
+                    },
+                )
+                .map_err(error)?;
+        }
+        let orcid_boxes: Vec<BoundingBox> = output.links[links_start..]
+            .iter()
+            .filter(|l| l.uri.to_ascii_lowercase().contains("orcid.org/"))
+            .map(|l| l.bbox)
+            .collect();
+        if !orcid_boxes.is_empty() {
+            interpreter.glyphs.retain(|g| {
+                let text = g.text.as_str();
+                if text.is_empty() || !text.chars().all(|c| matches!(c, ']' | '[')) {
+                    return true;
+                }
+                let cx = g.bbox.x + g.bbox.width / 2.0;
+                let cy = g.bbox.y + g.bbox.height / 2.0;
+                !orcid_boxes.iter().any(|b| {
+                    cx >= b.x - 2.0 && cx <= b.x2() + 2.0 && cy >= b.y - 2.0 && cy <= b.y2() + 2.0
+                })
+            });
+        }
+        layout::append_page(
+            output,
+            &mut info,
+            &mut interpreter.glyphs,
+            &interpreter.fonts,
+            &interpreter.graphics,
+        );
+        output.graphics.append(&mut interpreter.graphics);
+        Ok(())
+    })();
+    if let Err(error) = result {
+        info.extraction_status = nosco_models::ExtractionStatus::Failed;
+        info.error = Some(match error {
+            PdfError::Page { message, .. } => message,
+            other => other.to_string(),
+        });
+        interpreter.glyphs.clear();
+        interpreter.graphics.clear();
+        interpreter.active_forms.clear();
+        output.links.truncate(links_start);
+    }
+    output.pages.push(info);
 }
 
 fn extract_page_labels(
@@ -843,6 +902,18 @@ struct Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            fonts: Vec::new(),
+            font_ids: HashMap::new(),
+            glyphs: Vec::new(),
+            graphics: Vec::new(),
+            active_forms: Vec::new(),
+            remaining: CONTENT_LIMIT,
+        }
+    }
+
     fn resource(
         &self,
         resources: Option<&'a Dictionary>,
@@ -1101,70 +1172,70 @@ impl<'a> Interpreter<'a> {
         } else {
             t.char_space * horizontal_scale * t.size.signum()
         };
+        let rise_scale = Matrix::translation(0.0, t.rise)
+            .then(Matrix::scale(t.size * t.hscale / 1000.0, t.size / 1000.0));
+        let glyph_color = if matches!(t.render, 1 | 5) {
+            state.stroke
+        } else {
+            state.fill
+        };
+        let emit_allowed = size.is_finite() && size > 0.01 && t.render != 7;
+        let descent_1000 = font.descent * 1000.0;
+        let ascent_1000 = font.ascent * 1000.0;
+        let rotated = direction != Direction::Right;
         while !bytes.is_empty() {
             let glyph = font.decode(bytes);
             bytes = &bytes[glyph.byte_len..];
             let spacing = t.char_space + if glyph.word_space { t.word_space } else { 0.0 };
-            let matrix = state.ctm.then(position.text);
-            let text_matrix = matrix
-                .then(Matrix::translation(0.0, t.rise))
-                .then(Matrix::scale(t.size * t.hscale / 1000.0, t.size / 1000.0));
-            let origin = text_matrix.point(0.0, 0.0);
-            let edge = if font.vertical {
-                text_matrix.point(0.0, glyph.vertical_metric[0])
-            } else {
-                text_matrix.point(glyph.width, 0.0)
-            };
-            let (start, baseline) = project(origin);
-            let (end, _) = project(edge);
-            let (_, base_without_rise) = project(matrix.point(0.0, 0.0));
-            let bbox = if font.vertical {
-                let [_, vx, vy] = glyph.vertical_metric;
-                text_matrix.rect(
-                    state.clip.page,
-                    -vx,
-                    font.descent * 1000.0 - vy,
-                    glyph.width - vx,
-                    font.ascent * 1000.0 - vy,
-                )
-            } else {
-                text_matrix.rect(
-                    state.clip.page,
-                    0.0,
-                    font.descent * 1000.0,
-                    glyph.width,
-                    font.ascent * 1000.0,
-                )
-            };
-            // Mode 3 commonly carries the searchable OCR layer on scanned pages.
-            if size.is_finite()
-                && size > 0.01
-                && t.render != 7
-                && !glyph.text.is_empty()
-                && start.is_finite()
-                && end.is_finite()
-                && baseline.is_finite()
-                && let Some(bbox) = state.clip.intersection(&bbox, true)
-            {
-                self.glyphs.push(Glyph {
-                    text: glyph.text.as_ref().into(),
-                    bbox,
-                    font: font_id,
-                    size,
-                    color: if matches!(t.render, 1 | 5) {
-                        state.stroke
+            if emit_allowed && !glyph.text.is_empty() {
+                let matrix = state.ctm.then(position.text);
+                let text_matrix = matrix.then(rise_scale);
+                let origin = text_matrix.point(0.0, 0.0);
+                let edge = if font.vertical {
+                    text_matrix.point(0.0, glyph.vertical_metric[0])
+                } else {
+                    text_matrix.point(glyph.width, 0.0)
+                };
+                let (start, baseline) = project(origin);
+                let (end, _) = project(edge);
+                let (_, base_without_rise) = project(matrix.point(0.0, 0.0));
+                if start.is_finite() && end.is_finite() && baseline.is_finite() {
+                    let bbox = if font.vertical {
+                        let [_, vx, vy] = glyph.vertical_metric;
+                        text_matrix.rect(
+                            state.clip.page,
+                            -vx,
+                            descent_1000 - vy,
+                            glyph.width - vx,
+                            ascent_1000 - vy,
+                        )
                     } else {
-                        state.fill
-                    },
-                    direction,
-                    rotated: direction != Direction::Right,
-                    start,
-                    end,
-                    baseline,
-                    rise: base_without_rise - baseline,
-                    space_width,
-                    char_space: character_spacing,
-                });
+                        text_matrix.rect(
+                            state.clip.page,
+                            0.0,
+                            descent_1000,
+                            glyph.width,
+                            ascent_1000,
+                        )
+                    };
+                    if let Some(bbox) = state.clip.intersection(&bbox, true) {
+                        self.glyphs.push(Glyph {
+                            text: glyph.text.as_ref().into(),
+                            bbox,
+                            font: font_id,
+                            size,
+                            color: glyph_color,
+                            direction,
+                            rotated,
+                            start,
+                            end,
+                            baseline,
+                            rise: base_without_rise - baseline,
+                            space_width,
+                            char_space: character_spacing,
+                        });
+                    }
+                }
             }
             if font.vertical {
                 position.advance(0.0, glyph.vertical_metric[0] * t.size / 1000.0 + spacing);

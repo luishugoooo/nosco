@@ -11,7 +11,7 @@ use std::{io, path::Path};
 use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64;
 
-pub use decode::{DecodeResult, DecodeScratch};
+pub use decode::{DecodeResult, DecodeScratch, Rows};
 pub use number::parse_hex_float;
 pub use pattern::Pattern;
 
@@ -175,9 +175,10 @@ impl Observations {
     }
 
     fn probe(&self, key: &[u8]) -> (usize, Option<usize>) {
-        let mask = self.table.len() - 1;
+        let len = self.table.len();
+        let mask = len - 1;
         let mut slot = xxh3_64(key) as usize & mask;
-        loop {
+        for _ in 0..len {
             let entry = self.table[slot];
             if entry == 0 {
                 return (slot, None);
@@ -188,6 +189,7 @@ impl Observations {
             }
             slot = (slot + 1) & mask;
         }
+        (slot, None)
     }
 
     fn find(&self, key: &[u8]) -> Option<usize> {
@@ -206,9 +208,66 @@ pub struct CrfModel {
     observations: Observations,
     unigram: Sparse<UnigramWeight>,
     bigram: Sparse<BigramWeight>,
+    static_uni: Vec<f64>,
+    static_bi: Vec<f64>,
+    dynamic_patterns: Vec<usize>,
+    has_dynamic_bi: bool,
 }
 
 impl CrfModel {
+    pub(crate) fn finish_precompute(&mut self) {
+        const MAX_STATIC_BI_LABELS: usize = 4096;
+        let y = self.labels.len();
+        self.static_uni = vec![0.0; y];
+        self.static_bi.clear();
+        self.dynamic_patterns.clear();
+        if self.patterns.is_empty() {
+            self.has_dynamic_bi = true;
+            return;
+        }
+        let mut static_bi: Vec<f64> = Vec::new();
+        let mut has_dynamic_bi = false;
+        let mut obs = Vec::new();
+        for (idx, pattern) in self.patterns.iter().enumerate() {
+            let kind = pattern.as_str().as_bytes()[0];
+            if self.autouni && kind == b'b' {
+                continue;
+            }
+            if pattern.is_static() {
+                obs.clear();
+                if self.autouni {
+                    obs.push(b'u');
+                }
+                obs.extend_from_slice(pattern.as_str().as_bytes());
+                if let Some(id) = self.observations.find(&obs) {
+                    let bi_weights = self.bigram.get(id);
+                    if !bi_weights.is_empty() && y > MAX_STATIC_BI_LABELS {
+                        self.dynamic_patterns.push(idx);
+                        has_dynamic_bi = true;
+                        continue;
+                    }
+                    for w in self.unigram.get(id) {
+                        self.static_uni[usize::from(w.label)] += w.weight;
+                    }
+                    if !bi_weights.is_empty() {
+                        if static_bi.is_empty() {
+                            static_bi = vec![0.0; y * y];
+                        }
+                        for w in bi_weights {
+                            static_bi[usize::from(w.prev) * y + usize::from(w.cur)] += w.weight;
+                        }
+                    }
+                }
+            } else {
+                self.dynamic_patterns.push(idx);
+                if !self.autouni && matches!(kind, b'b' | b'*') {
+                    has_dynamic_bi = true;
+                }
+            }
+        }
+        self.static_bi = static_bi;
+        self.has_dynamic_bi = has_dynamic_bi;
+    }
     /// Load a compact binary model, a gzip-compressed Wapiti model, or a
     /// plain Wapiti model by inspecting the file's magic bytes.
     pub fn load_auto(path: impl AsRef<Path>) -> Result<Self, CrfError> {

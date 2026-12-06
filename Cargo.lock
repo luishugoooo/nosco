@@ -655,6 +655,7 @@ dependencies = [
 name = "nosco-features"
 version = "0.3.0"
 dependencies = [
+ "nosco-crf",
  "nosco-lexicon",
  "nosco-pdf",
  "regex",
@@ -691,6 +692,7 @@ dependencies = [
  "lopdf",
  "nosco-models",
  "quick-xml",
+ "rayon",
  "schemars",
  "serde",
  "thiserror",

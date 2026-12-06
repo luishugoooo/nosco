@@ -196,21 +196,22 @@ impl Lexicon {
     /// Apostrophes are literal, as in the dictionary's contraction entries.
     pub fn in_dictionary(&self, word: &str) -> bool {
         let word = word.strip_suffix(['.', ',', ':', ';']).unwrap_or(word);
-        let word = lowercase(word);
-        match word.split_once('-').or_else(|| word.split_once(' ')) {
-            Some((left, right)) => {
-                self.dictionary.contains(left) && self.dictionary.contains(right)
+        with_lowercase(word, |word| {
+            match word.split_once('-').or_else(|| word.split_once(' ')) {
+                Some((left, right)) => {
+                    self.dictionary.contains(left) && self.dictionary.contains(right)
+                }
+                None => self.dictionary.contains(word),
             }
-            None => self.dictionary.contains(&word),
-        }
+        })
     }
 
     pub fn in_first_names(&self, word: &str) -> bool {
-        self.first_names.contains(&lowercase(word))
+        with_lowercase(word, |w| self.first_names.contains(w))
     }
 
     pub fn in_last_names(&self, word: &str) -> bool {
-        self.last_names.contains(&lowercase(word))
+        with_lowercase(word, |w| self.last_names.contains(w))
     }
 
     pub fn in_countries(&self, word: &str) -> bool {
@@ -249,6 +250,27 @@ fn name_field(line: &str) -> Option<&str> {
 
 fn java_trim(text: &str) -> &str {
     text.trim_matches(|ch| ch <= ' ')
+}
+
+pub(crate) fn with_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        if !bytes.iter().any(u8::is_ascii_uppercase) {
+            return f(text);
+        }
+        if bytes.len() <= 64 {
+            let mut stack = [0u8; 64];
+            let slice = &mut stack[..bytes.len()];
+            for (dst, &src) in slice.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: lowercasing ASCII bytes always yields valid UTF-8.
+            let lowered = std::str::from_utf8(slice).expect("ASCII is valid UTF-8");
+            return f(lowered);
+        }
+        return f(&text.to_ascii_lowercase());
+    }
+    f(&text.to_lowercase())
 }
 
 fn lowercase(text: &str) -> Cow<'_, str> {

@@ -9,14 +9,21 @@ use regex::Regex;
 use crate::factory::*;
 use crate::text::{address_flags, has_layout_space, layout_parts, match_flags};
 use crate::{
-    BLOCK, FeatureMatrix, LINE, boundary, clean_token, columns, filtered, flag, lexical_columns,
-    token_classes,
+    BLOCK, FeatureMatrix, FeatureTable, FeatureTableView, LINE, boundary, clean_token, filtered,
+    flag, token_classes,
 };
 
 /// A segmentation row maps to one index in `LayoutDocument::lines`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SegmentationInput {
     pub features: FeatureMatrix,
+    pub line_indices: Vec<usize>,
+}
+
+/// Arena-backed segmentation input for zero-allocation CRF decoding.
+#[derive(Clone, Debug, Default)]
+pub struct SegmentationTableInput {
+    pub features: FeatureTable,
     pub line_indices: Vec<usize>,
 }
 
@@ -29,11 +36,58 @@ pub struct RefSegmenterInput {
     pub token_indices: Vec<usize>,
 }
 
+/// Arena-backed reference segmenter input for zero-allocation CRF decoding.
+#[derive(Clone, Debug, Default)]
+pub struct RefSegmenterTableInput {
+    pub features: FeatureTable,
+    pub line_indices: Vec<usize>,
+    pub token_indices: Vec<usize>,
+}
+
 /// Token mapping for fulltext rows, including rows reused by figure and table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FulltextInput {
     pub features: FeatureMatrix,
     pub token_indices: Vec<usize>,
+}
+
+/// Arena-backed fulltext input for zero-allocation CRF decoding.
+#[derive(Clone, Debug, Default)]
+pub struct FulltextTableInput {
+    pub features: FeatureTable,
+    pub token_indices: Vec<usize>,
+}
+
+impl FulltextTableInput {
+    /// Zero-copy subset view of the original body features for Figure/Table sub-decoders.
+    pub fn select_view(&self, token_indices: &[usize]) -> FeatureTableView<'_> {
+        let row_indices = if self.token_indices.is_sorted() {
+            token_indices
+                .iter()
+                .filter_map(|i| self.token_indices.binary_search(i).ok())
+                .collect()
+        } else {
+            let by_token: HashMap<usize, usize> = self
+                .token_indices
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(pos, tok)| (tok, pos))
+                .collect();
+            token_indices
+                .iter()
+                .filter_map(|i| by_token.get(i).copied())
+                .collect()
+        };
+        FeatureTableView::new(&self.features, row_indices)
+    }
+
+    pub fn into_matrix_input(self) -> FulltextInput {
+        FulltextInput {
+            features: self.features.into_matrix(),
+            token_indices: self.token_indices,
+        }
+    }
 }
 
 impl FulltextInput {
@@ -233,6 +287,17 @@ pub fn extract_segmentation_input_with_geometry(
     geometry: &Geometry<'_>,
     lexicon: &Lexicon,
 ) -> SegmentationInput {
+    let table = extract_segmentation_table_with_geometry(geometry, lexicon);
+    SegmentationInput {
+        features: table.features.into_matrix(),
+        line_indices: table.line_indices,
+    }
+}
+
+pub fn extract_segmentation_table_with_geometry(
+    geometry: &Geometry<'_>,
+    lexicon: &Lexicon,
+) -> SegmentationTableInput {
     let doc = geometry.document();
     let texts: Vec<_> = (0..doc.lines.len())
         .map(|i| line_text(doc.line_tokens(i)))
@@ -265,10 +330,8 @@ pub fn extract_segmentation_input_with_geometry(
     let mut document_position = 0;
     let mut page_positions = HashMap::<_, usize>::new();
     let mut font_state = FontState::default();
-    let mut output = SegmentationInput {
-        features: FeatureMatrix {
-            rows: Vec::with_capacity(doc.lines.len()),
-        },
+    let mut output = SegmentationTableInput {
+        features: FeatureTable::with_capacity(doc.lines.len(), 33),
         line_indices: Vec::with_capacity(doc.lines.len()),
     };
     let mut previous_page = None;
@@ -300,69 +363,70 @@ pub fn extract_segmentation_input_with_geometry(
                 let mut terms = line.split_whitespace();
                 let Some(first) = terms.next() else { continue };
                 let second = terms.next().unwrap_or(first);
-                let mut row = Vec::with_capacity(33);
-                row.extend([first.into(), second.into(), first.to_lowercase()]);
-                row.extend((1..=4).map(|n| prefix(first, n)));
+                let first_cell = output.features.alloc_str(first);
+                let first_start = match first_cell {
+                    crate::Cell::Arena { start, .. } => start,
+                    crate::Cell::Static(_) => unreachable!(),
+                };
+                output.features.cells.push(first_cell);
+                output.features.push_str(second);
+                output.features.push_lowercase(first, first_cell);
+                output.features.push_prefixes(first, first_start);
                 let block_start = line_index == block.line_range.start
                     || output
                         .features
-                        .rows
-                        .last()
-                        .is_some_and(|row| row[7] == "BLOCKEND");
+                        .last_row_cell(7)
+                        .is_some_and(|val| val == "BLOCKEND");
                 let new_page = previous_page != Some(block.page);
-                if new_page && let Some(previous) = output.features.rows.last_mut() {
-                    previous[8] = PAGE[2].into();
+                if new_page {
+                    output.features.set_last_row_static(8, PAGE[2]);
                 }
                 previous_page = Some(block.page);
-                columns(
-                    &mut row,
-                    [
-                        boundary(block_start, line_index + 1 == block.line_range.end, BLOCK),
-                        boundary(new_page, false, PAGE),
-                    ],
-                );
-                columns(&mut row, font_state.columns(style_token));
-                columns(&mut row, token_classes(first, false));
-                columns(
-                    &mut row,
-                    [
-                        flag(is_proper_name(first, lexicon)),
-                        flag(lexicon.in_dictionary(first)),
-                        "0",
-                        flag(is_year(first)),
-                        flag(is_month(first)),
-                        flag(is_email(first)),
-                        flag(is_http(first)),
-                    ],
-                );
-                row.push(relative_document_position(document_position, total).to_string());
-                row.push(
-                    relative_document_position(*page_position, page_totals[&block.page])
-                        .to_string(),
-                );
+                output.features.push_statics([
+                    boundary(block_start, line_index + 1 == block.line_range.end, BLOCK),
+                    boundary(new_page, false, PAGE),
+                ]);
+                output
+                    .features
+                    .push_statics(font_state.columns(style_token));
+                output.features.push_statics(token_classes(first, false));
+                output.features.push_statics([
+                    flag(is_proper_name(first, lexicon)),
+                    flag(lexicon.in_dictionary(first)),
+                    "0",
+                    flag(is_year(first)),
+                    flag(is_month(first)),
+                    flag(is_email(first)),
+                    flag(is_http(first)),
+                ]);
+                output
+                    .features
+                    .push_usize(relative_document_position(document_position, total));
+                output.features.push_usize(relative_document_position(
+                    *page_position,
+                    page_totals[&block.page],
+                ));
                 let profile = punctuation_profile(line);
                 let profile_length = utf16_len(&profile);
-                row.push(if profile.is_empty() {
-                    "no".into()
+                if profile.is_empty() {
+                    output.features.push_static("no");
                 } else {
-                    profile
-                });
-                row.push(profile_length.to_string());
-                row.push(linear_scaling(utf16_len(line), longest, 10).to_string());
+                    output.features.push_str(&profile);
+                }
+                output.features.push_usize(profile_length);
+                output
+                    .features
+                    .push_usize(linear_scaling(utf16_len(line), longest, 10));
                 let repeated = near_page_edge(i, block.page)
                     .then(|| pattern(line))
                     .filter(|pattern| patterns.get(pattern).is_some_and(|count| *count > 1));
-                columns(
-                    &mut row,
-                    [
-                        flag(graphics[0]),
-                        flag(graphics[1]),
-                        flag(repeated.is_some()),
-                        flag(repeated.is_some_and(|pattern| seen.insert(pattern))),
-                        flag(in_main_area),
-                    ],
-                );
-                output.features.rows.push(row);
+                output.features.push_statics([
+                    flag(graphics[0]),
+                    flag(graphics[1]),
+                    flag(repeated.is_some()),
+                    flag(repeated.is_some_and(|pattern| seen.insert(pattern))),
+                    flag(in_main_area),
+                ]);
                 output.line_indices.push(line_index);
             }
         }
@@ -471,17 +535,17 @@ fn selected_tokens<'a>(doc: &'a LayoutDocument, indices: &[usize]) -> Vec<Select
         .collect()
 }
 
-pub fn extract_header_features(
+pub fn extract_header_table(
     doc: &LayoutDocument,
     token_indices: &[usize],
     lexicon: &Lexicon,
-) -> FeatureMatrix {
+) -> FeatureTable {
     let tokens = selected_tokens(doc, token_indices);
     let (smallest, largest, average) = font_statistics(doc, token_indices);
     let mut alignment = Alignment::default();
     let mut font = FontState::default();
     let mut block_lexicon = None;
-    let mut rows = Vec::with_capacity(tokens.len());
+    let mut table = FeatureTable::with_capacity(tokens.len(), 32);
     for (i, current) in tokens.iter().enumerate() {
         let SelectedToken { index, token, text } = current;
         let previous = i.checked_sub(1).map(|i| &tokens[i]);
@@ -507,45 +571,46 @@ pub fn extract_header_features(
         let [location, email, url] = block_lexicon
             .as_ref()
             .map_or([false; 3], |matches| matches.flags(*index));
-        let mut row = lexical_columns(text, 32);
-        columns(
-            &mut row,
-            [
-                if block_end {
-                    BLOCK[2]
-                } else {
-                    boundary(block_start, false, BLOCK)
-                },
-                if block_end {
-                    LINE[2]
-                } else {
-                    boundary(line_start, line_end, LINE)
-                },
-                alignment.label(),
-            ],
-        );
-        columns(&mut row, font.columns(token));
-        columns(&mut row, token_classes(text, false));
-        columns(
-            &mut row,
-            [
-                flag(is_proper_name(text, lexicon)),
-                flag(lexicon.in_dictionary(text)),
-                flag(is_year(text)),
-                flag(is_month(text)),
-                flag(location),
-                flag(email),
-                flag(url),
-                punct_type(text),
-                flag(token.font_size == largest),
-                flag(token.font_size == smallest),
-                flag(token.font_size > average),
-                "0",
-            ],
-        );
-        rows.push(row);
+        table.push_lexical(text);
+        table.push_statics([
+            if block_end {
+                BLOCK[2]
+            } else {
+                boundary(block_start, false, BLOCK)
+            },
+            if block_end {
+                LINE[2]
+            } else {
+                boundary(line_start, line_end, LINE)
+            },
+            alignment.label(),
+        ]);
+        table.push_statics(font.columns(token));
+        table.push_statics(token_classes(text, false));
+        table.push_statics([
+            flag(is_proper_name(text, lexicon)),
+            flag(lexicon.in_dictionary(text)),
+            flag(is_year(text)),
+            flag(is_month(text)),
+            flag(location),
+            flag(email),
+            flag(url),
+            punct_type(text),
+            flag(token.font_size == largest),
+            flag(token.font_size == smallest),
+            flag(token.font_size > average),
+            "0",
+        ]);
     }
-    FeatureMatrix { rows }
+    table
+}
+
+pub fn extract_header_features(
+    doc: &LayoutDocument,
+    token_indices: &[usize],
+    lexicon: &Lexicon,
+) -> FeatureMatrix {
+    extract_header_table(doc, token_indices, lexicon).into_matrix()
 }
 
 static NUMBERED_CALLOUT: LazyLock<Regex> = LazyLock::new(|| {
@@ -613,12 +678,20 @@ pub fn extract_fulltext_input(
     extract_fulltext_input_with_geometry(&Geometry::new(doc), token_indices, references)
 }
 
+pub fn extract_fulltext_table_with_geometry(
+    geometry: &Geometry<'_>,
+    token_indices: &[usize],
+    references: &[ReferenceCallout<'_>],
+) -> FulltextTableInput {
+    fulltext_table_rows(geometry, token_indices, references, None)
+}
+
 pub fn extract_fulltext_input_with_geometry(
     geometry: &Geometry<'_>,
     token_indices: &[usize],
     references: &[ReferenceCallout<'_>],
 ) -> FulltextInput {
-    fulltext_rows(geometry, token_indices, references, None)
+    fulltext_table_rows(geometry, token_indices, references, None).into_matrix_input()
 }
 
 fn selected_char_positions(doc: &LayoutDocument, indices: &[usize]) -> (Vec<usize>, usize) {
@@ -638,12 +711,12 @@ fn selected_char_positions(doc: &LayoutDocument, indices: &[usize]) -> (Vec<usiz
     (offsets, total)
 }
 
-fn fulltext_rows(
+fn fulltext_table_rows(
     geometry: &Geometry<'_>,
     indices: &[usize],
     references: &[ReferenceCallout<'_>],
     wanted: Option<&HashSet<usize>>,
-) -> FulltextInput {
+) -> FulltextTableInput {
     let doc = geometry.document();
     let tokens = selected_tokens(doc, indices);
     let (offsets, total) = selected_char_positions(doc, indices);
@@ -653,10 +726,8 @@ fn fulltext_rows(
     let mut graphics = [false; 2];
     let mut offset_index = 0;
     let capacity = wanted.map_or(tokens.len(), HashSet::len);
-    let mut output = FulltextInput {
-        features: FeatureMatrix {
-            rows: Vec::with_capacity(capacity),
-        },
+    let mut output = FulltextTableInput {
+        features: FeatureTable::with_capacity(capacity, 27),
         token_indices: Vec::with_capacity(capacity),
     };
 
@@ -689,40 +760,37 @@ fn fulltext_rows(
         if wanted.is_some_and(|wanted| !wanted.contains(index)) {
             continue;
         }
-        let mut row = lexical_columns(text, 27);
+        output.features.push_lexical(text);
         let end_block =
             (block_end && next.is_some()) || (actual_block_end && !token.new_line_after);
-        columns(
-            &mut row,
-            [
-                boundary(block_start, end_block, BLOCK),
-                if end_block && !block_start {
-                    LINE[2]
-                } else {
-                    boundary(line_start, line_end, LINE)
-                },
-                alignment.label(),
-            ],
-        );
-        columns(&mut row, style);
-        columns(&mut row, token_classes(text, false));
-        row.push(punct_type(text).into());
-        row.push(relative_document_position(position, total).to_string());
+        output.features.push_statics([
+            boundary(block_start, end_block, BLOCK),
+            if end_block && !block_start {
+                LINE[2]
+            } else {
+                boundary(line_start, line_end, LINE)
+            },
+            alignment.label(),
+        ]);
+        output.features.push_statics(style);
+        output.features.push_statics(token_classes(text, false));
+        output.features.push_static(punct_type(text));
+        output
+            .features
+            .push_usize(relative_document_position(position, total));
         let height = geometry
             .pages
             .get(&token.page)
             .map_or(0.0, |page| page.height);
-        row.push(discretize_position(token.bbox.y, height, 12).to_string());
-        columns(
-            &mut row,
-            [
-                flag(graphics[0]),
-                callouts.kind,
-                flag(callouts.known.contains(text.as_ref())),
-                flag(token.superscript),
-            ],
-        );
-        output.features.rows.push(row);
+        output
+            .features
+            .push_usize(discretize_position(token.bbox.y, height, 12));
+        output.features.push_statics([
+            flag(graphics[0]),
+            callouts.kind,
+            flag(callouts.known.contains(text.as_ref())),
+            flag(token.superscript),
+        ]);
         output.token_indices.push(*index);
     }
     output
@@ -753,7 +821,9 @@ fn caption_rows(doc: &LayoutDocument, token_indices: &[usize]) -> FeatureMatrix 
     }
     let requested: HashSet<_> = token_indices.iter().copied().collect();
     let all: Vec<_> = (0..doc.tokens.len()).collect();
-    fulltext_rows(&Geometry::new(doc), &all, &[], Some(&requested)).select(token_indices)
+    fulltext_table_rows(&Geometry::new(doc), &all, &[], Some(&requested))
+        .into_matrix_input()
+        .select(token_indices)
 }
 
 #[derive(Clone, Copy)]
@@ -783,32 +853,37 @@ struct ReferencePosition {
     line: ReferenceLine,
 }
 
-fn reference_row(text: &str, positions: ReferencePosition, lexicon: &Lexicon) -> Vec<String> {
-    let mut row = lexical_columns(text, 28);
-    columns(&mut row, [positions.line_status, positions.alignment]);
-    columns(&mut row, token_classes(text, false));
-    columns(
-        &mut row,
-        [
-            flag(is_proper_name(text, lexicon)),
-            flag(lexicon.in_dictionary(text)),
-            "0",
-            "0",
-            flag(is_year(text)),
-            flag(is_month(text)),
-            flag(is_http(text)),
-            punct_type(text),
-        ],
-    );
-    row.push(linear_scaling(positions.offset, positions.line.length, 10).to_string());
-    row.push(linear_scaling(positions.line.length, positions.max_line_length, 10).to_string());
-    row.push(positions.block_status.into());
-    row.push(match positions.line.punctuation_count {
-        0 => "no".into(),
-        count => count.min(10).to_string(),
-    });
-    row.push("0".into());
-    row
+fn push_reference_row(
+    table: &mut FeatureTable,
+    text: &str,
+    positions: ReferencePosition,
+    lexicon: &Lexicon,
+) {
+    table.push_lexical(text);
+    table.push_statics([positions.line_status, positions.alignment]);
+    table.push_statics(token_classes(text, false));
+    table.push_statics([
+        flag(is_proper_name(text, lexicon)),
+        flag(lexicon.in_dictionary(text)),
+        "0",
+        "0",
+        flag(is_year(text)),
+        flag(is_month(text)),
+        flag(is_http(text)),
+        punct_type(text),
+    ]);
+    table.push_usize(linear_scaling(positions.offset, positions.line.length, 10));
+    table.push_usize(linear_scaling(
+        positions.line.length,
+        positions.max_line_length,
+        10,
+    ));
+    table.push_static(positions.block_status);
+    match positions.line.punctuation_count {
+        0 => table.push_static("no"),
+        count => table.push_usize(count.min(10)),
+    }
+    table.push_static("0");
 }
 
 pub fn extract_reference_segmenter_features(
@@ -816,7 +891,9 @@ pub fn extract_reference_segmenter_features(
     token_indices: &[usize],
     lexicon: &Lexicon,
 ) -> FeatureMatrix {
-    extract_reference_segmenter_input(doc, token_indices, lexicon).features
+    extract_reference_segmenter_table(doc, token_indices, lexicon)
+        .features
+        .into_matrix()
 }
 
 pub fn extract_reference_segmenter_input(
@@ -824,6 +901,19 @@ pub fn extract_reference_segmenter_input(
     token_indices: &[usize],
     lexicon: &Lexicon,
 ) -> RefSegmenterInput {
+    let table = extract_reference_segmenter_table(doc, token_indices, lexicon);
+    RefSegmenterInput {
+        features: table.features.into_matrix(),
+        line_indices: table.line_indices,
+        token_indices: table.token_indices,
+    }
+}
+
+pub fn extract_reference_segmenter_table(
+    doc: &LayoutDocument,
+    token_indices: &[usize],
+    lexicon: &Lexicon,
+) -> RefSegmenterTableInput {
     let tokens = selected_tokens(doc, token_indices);
     let range = |token: &SelectedToken<'_>| {
         doc.lines
@@ -853,10 +943,8 @@ pub fn extract_reference_segmenter_input(
         }
     }
 
-    let mut output = RefSegmenterInput {
-        features: FeatureMatrix {
-            rows: Vec::with_capacity(tokens.len()),
-        },
+    let mut output = RefSegmenterTableInput {
+        features: FeatureTable::with_capacity(tokens.len(), 28),
         line_indices: Vec::with_capacity(tokens.len()),
         token_indices: Vec::with_capacity(tokens.len()),
     };
@@ -894,7 +982,8 @@ pub fn extract_reference_segmenter_input(
             offset = 0;
         }
         let block_end = is_block_last(doc, token.index, token.token);
-        let row = reference_row(
+        push_reference_row(
+            &mut output.features,
             &token.text,
             ReferencePosition {
                 line_status: boundary(line_start, line_end, LINE),
@@ -906,7 +995,6 @@ pub fn extract_reference_segmenter_input(
             },
             lexicon,
         );
-        output.features.rows.push(row);
         output.line_indices.push(token.token.line_idx);
         output.token_indices.push(token.index);
     }
@@ -924,7 +1012,7 @@ pub fn extract_reference_segmenter_features_text(text: &str, lexicon: &Lexicon) 
         .map(|line| line.iter().map(|part| utf16_len(part)).sum::<usize>())
         .max()
         .unwrap_or(1);
-    let mut rows = Vec::new();
+    let mut table = FeatureTable::with_capacity(parts.len(), 28);
     for (line_index, parts) in lines.iter().enumerate() {
         let stats = ReferenceLine::new(&parts.concat());
         let last = parts.iter().rposition(|part| part != " " && part != "\n");
@@ -938,13 +1026,14 @@ pub fn extract_reference_segmenter_features_text(text: &str, lexicon: &Lexicon) 
             let Some(text) = clean_token(part) else {
                 continue;
             };
-            let block_start = rows.is_empty();
+            let block_start = table.is_empty();
             offset = if block_start {
                 0
             } else {
                 offset + utf16_len(&text)
             };
-            rows.push(reference_row(
+            push_reference_row(
+                &mut table,
                 &text,
                 ReferencePosition {
                     line_status: boundary(line_start, last == Some(i), LINE),
@@ -959,9 +1048,9 @@ pub fn extract_reference_segmenter_features_text(text: &str, lexicon: &Lexicon) 
                     line: stats,
                 },
                 lexicon,
-            ));
+            );
             line_start = false;
         }
     }
-    FeatureMatrix { rows }
+    table.into_matrix()
 }

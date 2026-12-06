@@ -223,7 +223,7 @@ impl CrfModel {
         {
             return Err(INVALID);
         }
-        Ok(Self {
+        let mut model = Self {
             model_type,
             autouni,
             labels,
@@ -231,7 +231,13 @@ impl CrfModel {
             observations,
             unigram,
             bigram,
-        })
+            static_uni: Vec::new(),
+            static_bi: Vec::new(),
+            dynamic_patterns: Vec::new(),
+            has_dynamic_bi: true,
+        };
+        model.finish_precompute();
+        Ok(model)
     }
 }
 

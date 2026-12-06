@@ -49,6 +49,14 @@ impl CrfModel {
         Ok(self.viterbi(rows, scratch, false)?.label_ids)
     }
 
+    pub fn tag_rows(
+        &self,
+        rows: &(impl Rows + ?Sized),
+        scratch: &mut DecodeScratch,
+    ) -> Result<Vec<usize>, CrfError> {
+        Ok(self.viterbi(rows, scratch, false)?.label_ids)
+    }
+
     pub fn tag_slices(
         &self,
         rows: &[&[&str]],
@@ -132,12 +140,12 @@ impl CrfModel {
         } = scratch;
         resize(alpha, matrix_len(t, y)?)?;
 
-        potentials.fill(self, rows, 0)?;
+        potentials.fill(self, rows, 0, false)?;
         potentials.exponentiate(0, false);
         alpha[..y].copy_from_slice(&potentials.uni);
         normalize(&mut alpha[..y]);
         for at in 1..t {
-            potentials.fill(self, rows, at)?;
+            potentials.fill(self, rows, at, true)?;
             potentials.exponentiate(at, false);
             let (past, future) = alpha.split_at_mut(at * y);
             let before = &past[past.len() - y..];
@@ -168,7 +176,7 @@ impl CrfModel {
                 *value *= scale;
             }
             if at > 0 {
-                potentials.fill(self, rows, at)?;
+                potentials.fill(self, rows, at, true)?;
                 potentials.exponentiate(at, false);
                 for (score, transitions) in previous.iter_mut().zip(potentials.bi.chunks_exact(y)) {
                     *score = current.iter().zip(transitions).map(|(b, p)| b * p).sum();
@@ -227,20 +235,26 @@ impl CrfModel {
             back,
             ..
         } = scratch;
-        potentials.fill(self, rows, 0)?;
+        let use_static_bi = !memm && !self.has_dynamic_bi && !self.static_bi.is_empty();
+        potentials.fill(self, rows, 0, false)?;
         if memm {
             potentials.exponentiate(0, true);
         }
         current.copy_from_slice(&potentials.uni);
         for at in 1..t {
-            potentials.fill(self, rows, at)?;
+            potentials.fill(self, rows, at, !use_static_bi)?;
             mem::swap(current, previous);
             let parents = &mut back[at * y..(at + 1) * y];
             if memm {
                 potentials.exponentiate(at, true);
                 advance::<true>(previous, &potentials.uni, &potentials.bi, current, parents);
             } else {
-                advance::<false>(previous, &potentials.uni, &potentials.bi, current, parents);
+                let bi = if use_static_bi {
+                    self.static_bi.as_slice()
+                } else {
+                    potentials.bi.as_slice()
+                };
+                advance::<false>(previous, &potentials.uni, bi, current, parents);
             }
         }
 
@@ -251,14 +265,19 @@ impl CrfModel {
         if scored {
             token_scores.reserve(t);
             for (at, &label) in label_ids.iter().enumerate() {
-                potentials.fill(self, rows, at)?;
+                potentials.fill(self, rows, at, at > 0 && !use_static_bi)?;
                 if memm {
                     potentials.exponentiate(at, true);
                 }
                 let score = if at == 0 {
                     potentials.uni[label]
                 } else {
-                    let transition = potentials.bi[label_ids[at - 1] * y + label];
+                    let bi = if use_static_bi {
+                        self.static_bi.as_slice()
+                    } else {
+                        potentials.bi.as_slice()
+                    };
+                    let transition = bi[label_ids[at - 1] * y + label];
                     if memm {
                         transition
                     } else {
@@ -289,13 +308,15 @@ fn advance<const PRODUCT: bool>(
         previous.iter().zip(bi.chunks_exact(uni.len())).enumerate()
     {
         // Previous-label order preserves Wapiti's first-wins tie-breaking.
-        for (((best, parent), &unigram), &bigram) in
-            current.iter_mut().zip(&mut *back).zip(uni).zip(transitions)
+        for ((best, parent), (&bigram, &unigram)) in current
+            .iter_mut()
+            .zip(&mut *back)
+            .zip(transitions.iter().zip(uni))
         {
             let score = if PRODUCT {
                 prefix * bigram
             } else {
-                prefix + (unigram + bigram)
+                prefix + bigram + unigram
             };
             if score > *best {
                 *best = score;
@@ -371,18 +392,25 @@ impl Potentials {
         model: &CrfModel,
         rows: &(impl Rows + ?Sized),
         at: usize,
+        fill_bi: bool,
     ) -> Result<(), CrfError> {
-        self.uni.fill(0.0);
-        if at > 0 {
-            self.bi.fill(0.0);
-        }
+        let nul_free = rows.is_nul_free();
         self.observation.clear();
         if model.autouni {
             self.observation.push(b'u');
         }
         if model.patterns.is_empty() {
+            self.uni.fill(0.0);
+            if fill_bi {
+                self.bi.fill(0.0);
+            }
             for col in 0..rows.width(at) {
-                let token = c_bytes(rows.get(at, col).unwrap());
+                let raw = rows.get(at, col).unwrap();
+                let token = if nul_free {
+                    raw.as_bytes()
+                } else {
+                    c_bytes(raw)
+                };
                 let key = if model.autouni {
                     self.observation.truncate(1);
                     self.observation.extend_from_slice(token);
@@ -397,24 +425,32 @@ impl Potentials {
                     token
                 };
                 if let Some(id) = model.observations.find(key) {
-                    self.add(model, id, at > 0);
+                    self.add(model, id, fill_bi);
                 }
             }
         } else {
-            for pattern in &model.patterns {
+            self.uni.copy_from_slice(&model.static_uni);
+            if fill_bi {
+                if model.static_bi.is_empty() {
+                    self.bi.fill(0.0);
+                } else {
+                    self.bi.copy_from_slice(&model.static_bi);
+                }
+            }
+            let prefix_len = usize::from(model.autouni);
+            let add_bi = fill_bi && model.has_dynamic_bi;
+            for &pat_idx in &model.dynamic_patterns {
+                let pattern = &model.patterns[pat_idx];
                 pattern.format(
                     rows.len(),
                     at,
-                    usize::from(model.autouni),
+                    prefix_len,
+                    nul_free,
                     &mut self.observation,
                     |row, col| rows.get(row, col),
                 )?;
-                let kind = pattern.as_str().as_bytes()[0];
-                if model.autouni && kind == b'b' {
-                    continue;
-                }
                 if let Some(id) = model.observations.find(&self.observation) {
-                    self.add(model, id, at > 0);
+                    self.add(model, id, add_bi);
                 }
             }
         }
@@ -473,10 +509,17 @@ fn exponentiate(scores: &mut [f64], normalize_row: bool) {
     }
 }
 
-trait Rows {
+pub trait Rows {
     fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn width(&self, row: usize) -> usize;
     fn get(&self, row: usize, col: usize) -> Option<&str>;
+    /// Return `true` if no cell ever contains an interior NUL byte, skipping C-string truncation.
+    fn is_nul_free(&self) -> bool {
+        false
+    }
 }
 
 impl<S: AsRef<str>> Rows for [Vec<S>] {

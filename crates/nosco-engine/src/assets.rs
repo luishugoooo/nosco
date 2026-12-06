@@ -1,10 +1,10 @@
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
+    sync::RwLock,
 };
 
-use nosco_crf::{CrfModel, DecodeScratch};
-use nosco_features::FeatureMatrix;
+use nosco_crf::{CrfModel, DecodeScratch, Rows};
 use nosco_lexicon::Lexicon;
 use nosco_models::{Capabilities, Operation, OperationCapability, PackMode, SchemaVersion};
 use rayon::prelude::*;
@@ -174,6 +174,7 @@ fn load_model(kind: ModelKind, path: &Path) -> Result<CrfModel, EngineError> {
 pub struct Engine {
     models: Vec<Option<CrfModel>>,
     lexicon: Lexicon,
+    lexicon_loaded: bool,
 }
 
 impl fmt::Debug for Engine {
@@ -320,6 +321,7 @@ impl Engine {
             return Ok(Self {
                 models: (0..ModelKind::ALL.len()).map(|_| None).collect(),
                 lexicon: Lexicon::empty(),
+                lexicon_loaded: false,
             });
         }
         Self::load_assets(assets_dir, entry.required, entry.optional)
@@ -354,7 +356,69 @@ impl Engine {
         Ok(Self {
             models: models?,
             lexicon: lexicon?,
+            lexicon_loaded: true,
         })
+    }
+
+    fn has_operation(&self, operation: Operation) -> bool {
+        if operation == Operation::Inspect {
+            return true;
+        }
+        let entry = OPERATIONS
+            .iter()
+            .find(|entry| entry.operation == operation)
+            .expect("every operation has an asset specification");
+        self.lexicon_loaded
+            && entry
+                .required
+                .iter()
+                .all(|&kind| self.models[kind as usize].is_some())
+    }
+
+    fn ensure_operation(&mut self, dir: &Path, operation: Operation) -> Result<(), EngineError> {
+        if self.has_operation(operation) {
+            return Ok(());
+        }
+        let entry = OPERATIONS
+            .iter()
+            .find(|entry| entry.operation == operation)
+            .expect("every operation has an asset specification");
+        let missing_models: Vec<ModelKind> = entry
+            .required
+            .iter()
+            .copied()
+            .chain(entry.optional.iter().copied().filter(|&kind| {
+                self.models[kind as usize].is_none() && dir.join(kind.compact_path()).is_file()
+            }))
+            .filter(|&kind| self.models[kind as usize].is_none())
+            .collect();
+        let need_lexicon = !self.lexicon_loaded;
+        let (loaded_models, loaded_lexicon) = rayon::join(
+            || {
+                missing_models
+                    .par_iter()
+                    .map(|&kind| {
+                        load_model(kind, &dir.join(kind.compact_path())).map(|m| (kind, m))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            },
+            || {
+                if need_lexicon {
+                    Lexicon::load_glex(&dir.join(LEXICON_FILE)).map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        let loaded_models = loaded_models?;
+        if let Some(lexicon) = loaded_lexicon? {
+            self.lexicon = lexicon;
+            self.lexicon_loaded = true;
+        }
+        for (kind, model) in loaded_models {
+            self.models[kind as usize] = Some(model);
+        }
+        Ok(())
     }
 
     pub fn lexicon(&self) -> &Lexicon {
@@ -373,14 +437,55 @@ impl Engine {
     pub(crate) fn tag(
         &self,
         kind: ModelKind,
-        features: &FeatureMatrix,
+        features: &(impl Rows + ?Sized),
         scratch: &mut DecodeScratch,
     ) -> Result<Vec<&str>, EngineError> {
         let model = self.model(kind)?;
         let ids = model
-            .tag(features.as_rows(), scratch)
+            .tag_rows(features, scratch)
             .map_err(|source| EngineError::Decode { kind, source })?;
         Ok(ids.into_iter().map(|id| model.label_name(id)).collect())
+    }
+}
+
+/// Persistent, lazily-loaded shared [`Engine`] for long-lived worker/serve processes.
+///
+/// Loads only the `.gcrf` models and `lexicon.glex` needed by the requested operations,
+/// never reloading already-loaded assets, and allows concurrent readers with zero lock contention.
+pub struct LazyEngine {
+    assets_dir: PathBuf,
+    inner: RwLock<Engine>,
+}
+
+impl LazyEngine {
+    pub fn new(assets_dir: PathBuf) -> Self {
+        Self {
+            assets_dir,
+            inner: RwLock::new(Engine {
+                models: (0..ModelKind::ALL.len()).map(|_| None).collect(),
+                lexicon: Lexicon::empty(),
+                lexicon_loaded: false,
+            }),
+        }
+    }
+
+    pub fn with_operation<R>(
+        &self,
+        operation: Operation,
+        f: impl FnOnce(&Engine) -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
+        {
+            let guard = self.inner.read().expect("LazyEngine lock poisoned");
+            if guard.has_operation(operation) {
+                return f(&guard);
+            }
+        }
+        {
+            let mut guard = self.inner.write().expect("LazyEngine lock poisoned");
+            guard.ensure_operation(&self.assets_dir, operation)?;
+        }
+        let guard = self.inner.read().expect("LazyEngine lock poisoned");
+        f(&guard)
     }
 }
 

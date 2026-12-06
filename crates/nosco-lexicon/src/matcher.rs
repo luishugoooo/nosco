@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use crate::cache::{Packed, Reader, invalid};
 use crate::tokenizer::{is_separator, normalize, normalized_tokens};
 use crate::word_set::WordSet;
-use crate::{java_trim, lowercase};
+use crate::{java_trim, lowercase, with_lowercase};
 
 // Three bytes per node and per edge leave room for 8 Mi nodes and 16 Mi token IDs.
 type TrieArray = Packed<3>;
@@ -61,7 +61,7 @@ impl FastMatcher {
     }
 
     fn token_id(&self, token: &str) -> Option<u32> {
-        self.vocabulary.find(&lowercase(token))
+        with_lowercase(token, |lower| self.vocabulary.find(lower))
     }
 
     fn for_each_match(&self, tokens: &[&str], mut emit: impl FnMut(usize, usize)) {

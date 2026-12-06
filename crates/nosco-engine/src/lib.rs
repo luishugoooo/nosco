@@ -13,7 +13,8 @@ use std::io;
 use std::path::PathBuf;
 
 pub use assets::{
-    ConversionReport, Engine, ModelConversionStat, ModelKind, capabilities, convert_grobid_home,
+    ConversionReport, Engine, LazyEngine, ModelConversionStat, ModelKind, capabilities,
+    convert_grobid_home,
 };
 pub use document::{HEADER_SAMPLE_PAGES, inspect_layout, inspect_pdf_bytes, inspect_pdf_file};
 use nosco_crf::CrfError;

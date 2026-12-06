@@ -6,8 +6,7 @@ use regex::Regex;
 
 use crate::factory::*;
 use crate::{
-    FeatureMatrix, LINE, boundary, clean_token, columns, flag, lexical_columns, token_classes,
-    whitespace_free,
+    FeatureMatrix, FeatureTable, LINE, boundary, clean_token, flag, token_classes, whitespace_free,
 };
 
 static URL: LazyLock<Regex> = LazyLock::new(|| {
@@ -54,9 +53,19 @@ fn pattern_flags(tokens: &[&str], patterns: &[&LazyLock<Regex>]) -> Vec<bool> {
         text.push_str(token);
     }
     let mut flags = vec![false; tokens.len()];
+    mark_pattern_hits(&text, &starts, patterns, &mut flags);
+    flags
+}
+
+fn mark_pattern_hits(
+    text: &str,
+    starts: &[usize],
+    patterns: &[&LazyLock<Regex>],
+    flags: &mut [bool],
+) {
     for pattern in patterns {
         let mut cursor = 0;
-        for hit in pattern.find_iter(&text) {
+        for hit in pattern.find_iter(text) {
             let start = cursor + starts[cursor..].partition_point(|&offset| offset < hit.start());
             if start == starts.len() {
                 break;
@@ -68,11 +77,10 @@ fn pattern_flags(tokens: &[&str], patterns: &[&LazyLock<Regex>]) -> Vec<bool> {
             cursor = end + 1;
         }
     }
-    flags
 }
 
 /// Takes pre-tokenized date input, with one row per non-whitespace token.
-pub fn extract_date_features(tokens: &[&str], _lexicon: &Lexicon) -> FeatureMatrix {
+pub fn extract_date_table(tokens: &[&str], _lexicon: &Lexicon) -> FeatureTable {
     let tokens: Vec<_> = tokens
         .iter()
         .filter_map(|text| whitespace_free(text))
@@ -83,64 +91,73 @@ pub fn extract_date_features(tokens: &[&str], _lexicon: &Lexicon) -> FeatureMatr
                     .any(|p| text.contains(p))
         })
         .collect();
-    let rows = tokens
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let mut row = lexical_columns(text, 18);
-            row.push(boundary(i == 0, i + 1 == tokens.len(), LINE).into());
-            columns(&mut row, token_classes(text, false));
-            columns(
-                &mut row,
-                [
-                    flag(is_year(text)),
-                    flag(is_month(text)),
-                    punct_type(text),
-                    "<date>",
-                ],
-            );
-            row
-        })
-        .collect();
-    FeatureMatrix { rows }
+    let mut table = FeatureTable::with_capacity(tokens.len(), 18);
+    for (i, text) in tokens.iter().enumerate() {
+        table.push_lexical(text);
+        table.push_static(boundary(i == 0, i + 1 == tokens.len(), LINE));
+        table.push_statics(token_classes(text, false));
+        table.push_statics([
+            flag(is_year(text)),
+            flag(is_month(text)),
+            punct_type(text),
+            "<date>",
+        ]);
+    }
+    table
+}
+
+pub fn extract_date_features(tokens: &[&str], lexicon: &Lexicon) -> FeatureMatrix {
+    extract_date_table(tokens, lexicon).into_matrix()
+}
+
+pub fn extract_name_citation_table(tokens: &[&str], lexicon: &Lexicon) -> FeatureTable {
+    extract_names_table(tokens, lexicon)
 }
 
 pub fn extract_name_citation_features(tokens: &[&str], lexicon: &Lexicon) -> FeatureMatrix {
-    extract_names(tokens, lexicon)
+    extract_names_table(tokens, lexicon).into_matrix()
 }
 
 pub fn extract_name_citation_features_layout(
     tokens: &[LayoutToken],
     lexicon: &Lexicon,
 ) -> FeatureMatrix {
-    extract_names(&layout_parts(tokens), lexicon)
+    extract_names_table(&layout_parts(tokens), lexicon).into_matrix()
 }
 
 /// The header author parser removes internal line breaks before generating name rows.
-pub fn extract_name_header_features(
+pub fn extract_name_header_table(
     tokens: &[&str],
     _line_starts: &[bool],
     lexicon: &Lexicon,
-) -> FeatureMatrix {
+) -> FeatureTable {
     let end = tokens.iter().rposition(|token| !token.trim().is_empty());
     let Some(end) = end else {
-        return FeatureMatrix::default();
+        return FeatureTable::default();
     };
     let tokens: Vec<_> = tokens[..=end]
         .iter()
         .map(|&token| if is_line_break(token) { " " } else { token })
         .collect();
-    extract_names(&tokens, lexicon)
+    extract_names_table(&tokens, lexicon)
+}
+
+pub fn extract_name_header_features(
+    tokens: &[&str],
+    line_starts: &[bool],
+    lexicon: &Lexicon,
+) -> FeatureMatrix {
+    extract_name_header_table(tokens, line_starts, lexicon).into_matrix()
 }
 
 fn is_line_break(text: &str) -> bool {
     matches!(text, "\n" | "\r" | "\r\n")
 }
 
-fn extract_names(tokens: &[&str], lexicon: &Lexicon) -> FeatureMatrix {
+fn extract_names_table(tokens: &[&str], lexicon: &Lexicon) -> FeatureTable {
     let title = match_flags(tokens.len(), lexicon.in_person_title_positions(tokens));
     let suffix = match_flags(tokens.len(), lexicon.in_person_suffix_positions(tokens));
-    let mut rows = Vec::with_capacity(tokens.len());
+    let mut table = FeatureTable::with_capacity(tokens.len(), 21);
     for (i, text) in tokens.iter().enumerate() {
         let Some(text) = clean_token(text) else {
             continue;
@@ -150,33 +167,29 @@ fn extract_names(tokens: &[&str], lexicon: &Lexicon) -> FeatureMatrix {
                 .iter()
                 .find(|&&t| t != " ")
                 .is_some_and(|t| is_line_break(t));
-        let mut row = lexical_columns(&text, 21);
+        table.push_lexical(&text);
         // FeaturesVectorName resets the newline flag at every non-space token.
-        row.push(boundary(i == 0, end, LINE).into());
-        columns(&mut row, token_classes(&text, false));
-        columns(
-            &mut row,
-            [
-                flag(lexicon.in_dictionary(&text)),
-                flag(lexicon.in_first_names(&text)),
-                flag(lexicon.in_last_names(&text)),
-                flag(title[i]),
-                flag(suffix[i]),
-                punct_type(&text),
-                "0",
-            ],
-        );
-        rows.push(row);
+        table.push_static(boundary(i == 0, end, LINE));
+        table.push_statics(token_classes(&text, false));
+        table.push_statics([
+            flag(lexicon.in_dictionary(&text)),
+            flag(lexicon.in_first_names(&text)),
+            flag(lexicon.in_last_names(&text)),
+            flag(title[i]),
+            flag(suffix[i]),
+            punct_type(&text),
+            "0",
+        ]);
     }
-    FeatureMatrix { rows }
+    table
 }
 
 /// Takes one affiliation sequence. Supply line starts and/or explicit newline tokens.
-pub fn extract_affiliation_features(
+pub fn extract_affiliation_table(
     tokens: &[&str],
     line_starts: &[bool],
     lexicon: &Lexicon,
-) -> FeatureMatrix {
+) -> FeatureTable {
     let mut next_starts_line = true;
     let mut visible = Vec::with_capacity(tokens.len());
     for (i, &token) in tokens.iter().enumerate() {
@@ -193,31 +206,33 @@ pub fn extract_affiliation_features(
     let terms: Vec<_> = visible.iter().map(|(text, _)| text.as_ref()).collect();
     let location = match_flags(terms.len(), lexicon.in_location_positions(&terms));
     let countries = country_flags(&terms, lexicon);
-    let rows = visible
-        .iter()
-        .enumerate()
-        .map(|(i, (text, start))| {
-            let end = visible.get(i + 1).is_none_or(|(_, start)| *start);
-            let mut row = lexical_columns(text, 22);
-            row.push(boundary(*start, end, LINE).into());
-            columns(&mut row, token_classes(text, true));
-            columns(
-                &mut row,
-                [
-                    flag(is_proper_name(text, lexicon)),
-                    flag(lexicon.in_dictionary(text)),
-                    "0", // The Java affiliation builder never sets firstName.
-                    flag(location[i]),
-                    flag(countries[i]),
-                    punct_type(text),
-                ],
-            );
-            row.push(word_shape(text));
-            row.push("<affiliation>".into());
-            row
-        })
-        .collect();
-    FeatureMatrix { rows }
+    let mut table = FeatureTable::with_capacity(visible.len(), 22);
+    for (i, (text, start)) in visible.iter().enumerate() {
+        let end = visible.get(i + 1).is_none_or(|(_, start)| *start);
+        table.push_lexical(text);
+        table.push_static(boundary(*start, end, LINE));
+        table.push_statics(token_classes(text, true));
+        table.push_statics([
+            flag(is_proper_name(text, lexicon)),
+            flag(lexicon.in_dictionary(text)),
+            "0", // The Java affiliation builder never sets firstName.
+            flag(location[i]),
+            flag(countries[i]),
+            punct_type(text),
+        ]);
+        let shape = word_shape(text);
+        table.push_str(&shape);
+        table.push_static("<affiliation>");
+    }
+    table
+}
+
+pub fn extract_affiliation_features(
+    tokens: &[&str],
+    line_starts: &[bool],
+    lexicon: &Lexicon,
+) -> FeatureMatrix {
+    extract_affiliation_table(tokens, line_starts, lexicon).into_matrix()
 }
 
 fn country_flags(terms: &[&str], lexicon: &Lexicon) -> Vec<bool> {
@@ -246,11 +261,11 @@ fn country_flags(terms: &[&str], lexicon: &Lexicon) -> Vec<bool> {
 
 /// Takes analyzer tokens for one citation. Retain explicit spaces for the
 /// gazetteer regexes and Java's sequence-position calculation.
-pub fn extract_citation_features(
+pub fn extract_citation_table(
     tokens: &[&str],
     _line_starts: &[bool],
     lexicon: &Lexicon,
-) -> FeatureMatrix {
+) -> FeatureTable {
     let mut parts = Vec::with_capacity(tokens.len());
     for &token in tokens {
         split_subdigits(token, &mut parts);
@@ -263,42 +278,56 @@ pub fn extract_citation_features(
     let publishers = match_flags(count, lexicon.in_publisher_positions(tokens));
     let places = match_flags(count, lexicon.in_location_positions(tokens));
     let collaborations = match_flags(count, lexicon.in_collaboration_positions(tokens));
-    let identifiers = pattern_flags(tokens, &[&DOI, &ARXIV]);
-    let urls = address_flags(tokens, false);
-    let mut rows = Vec::with_capacity(count);
+    // Build concatenated text + offsets ONCE for both identifiers and URLs.
+    let mut joined = String::with_capacity(count * 6);
+    let mut starts = Vec::with_capacity(count);
+    for token in tokens {
+        starts.push(joined.len());
+        joined.push_str(token);
+    }
+    let mut identifiers = vec![false; count];
+    mark_pattern_hits(&joined, &starts, &[&DOI, &ARXIV], &mut identifiers);
+    let mut urls = vec![false; count];
+    mark_pattern_hits(&joined, &starts, &[&URL], &mut urls);
+
+    let mut table = FeatureTable::with_capacity(count, 30);
     for (i, text) in tokens.iter().enumerate() {
         let Some(text) = clean_token(text) else {
             continue;
         };
-        let mut row = lexical_columns(&text, 30);
-        row.push(boundary(i == 0, i + 1 == count, LINE).into());
-        columns(&mut row, token_classes(&text, false));
+        table.push_lexical(&text);
+        table.push_static(boundary(i == 0, i + 1 == count, LINE));
+        table.push_statics(token_classes(&text, false));
         let first_name = lexicon.in_first_names(&text);
         let last_name = lexicon.in_last_names(&text);
-        columns(
-            &mut row,
-            [
-                flag(first_name || last_name),
-                flag(lexicon.in_dictionary(&text)),
-                flag(first_name),
-                flag(last_name),
-                flag(places[i]),
-                flag(is_year(&text)),
-                flag(is_month(&text)),
-                flag(urls[i]),
-                flag(collaborations[i]),
-                flag(journals[i] || abbreviated[i]),
-                flag(conferences[i]),
-                flag(publishers[i]),
-                flag(identifiers[i]),
-                punct_type(&text),
-            ],
-        );
-        row.push(linear_scaling(i, count, 12).to_string());
-        row.push("0".into());
-        rows.push(row);
+        table.push_statics([
+            flag(first_name || last_name),
+            flag(lexicon.in_dictionary(&text)),
+            flag(first_name),
+            flag(last_name),
+            flag(places[i]),
+            flag(is_year(&text)),
+            flag(is_month(&text)),
+            flag(urls[i]),
+            flag(collaborations[i]),
+            flag(journals[i] || abbreviated[i]),
+            flag(conferences[i]),
+            flag(publishers[i]),
+            flag(identifiers[i]),
+            punct_type(&text),
+        ]);
+        table.push_usize(linear_scaling(i, count, 12));
+        table.push_static("0");
     }
-    FeatureMatrix { rows }
+    table
+}
+
+pub fn extract_citation_features(
+    tokens: &[&str],
+    line_starts: &[bool],
+    lexicon: &Lexicon,
+) -> FeatureMatrix {
+    extract_citation_table(tokens, line_starts, lexicon).into_matrix()
 }
 
 fn split_subdigits<'a>(text: &'a str, parts: &mut Vec<&'a str>) {
