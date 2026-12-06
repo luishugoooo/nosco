@@ -1,7 +1,7 @@
 //! The v1 cache stores length-prefixed arrays in little-endian order.
 
-use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -10,26 +10,25 @@ pub(crate) fn invalid(message: &'static str) -> io::Error {
 }
 
 pub(crate) struct Reader {
-    file: BufReader<File>,
-    remaining: u64,
+    data: Vec<u8>,
+    pos: usize,
 }
 
 impl Reader {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let remaining = file.metadata()?.len();
-        Ok(Self {
-            file: BufReader::new(file),
-            remaining,
-        })
+        let data = fs::read(path)?;
+        Ok(Self { data, pos: 0 })
     }
 
     pub(crate) fn read(&mut self, bytes: &mut [u8]) -> io::Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes.len() as u64)
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .filter(|&end| end <= self.data.len())
             .ok_or_else(|| invalid("truncated cache"))?;
-        self.file.read_exact(bytes)
+        bytes.copy_from_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        Ok(())
     }
 
     fn bytes(&mut self, width: usize) -> io::Result<Vec<u8>> {
@@ -38,19 +37,14 @@ impl Reader {
         let len = (u32::from_le_bytes(count) as usize)
             .checked_mul(width)
             .ok_or_else(|| invalid("array exceeds address space"))?;
-        self.remaining = self
-            .remaining
-            .checked_sub(len as u64)
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.data.len())
             .ok_or_else(|| invalid("array exceeds cache length"))?;
-        let mut bytes = Vec::with_capacity(len);
-        self.file
-            .by_ref()
-            .take(len as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() != len {
-            return Err(invalid("truncated cache"));
-        }
-        Ok(bytes)
+        let slice = self.data[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(slice)
     }
 
     pub(crate) fn string(&mut self) -> io::Result<String> {
@@ -58,7 +52,7 @@ impl Reader {
     }
 
     pub(crate) fn finish(self) -> io::Result<()> {
-        if self.remaining != 0 {
+        if self.pos != self.data.len() {
             return Err(invalid("trailing cache data"));
         }
         Ok(())

@@ -16,6 +16,8 @@ pub(crate) struct Font {
     pub ascent: f64,
     pub descent: f64,
     pub vertical: bool,
+    math_sym: bool,
+    cached_space_width: f64,
     simple: Option<Box<[SimpleGlyph; 256]>>,
     unicode: CMap,
     encoding: CMap,
@@ -142,8 +144,23 @@ impl Font {
             .and_then(|obj| obj.as_array().ok())
             .and_then(|array| Some([number(array.first()?)?, number(array.get(1)?)?]))
             .unwrap_or([880.0, -1000.0]);
-        let simple =
-            (!composite).then(|| simple_font(doc, font, encoding_obj, descriptor, &name, standard));
+        let math_sym = is_math_symbol_font(&name);
+        let simple = (!composite).then(|| {
+            let mut table = simple_font(doc, font, encoding_obj, descriptor, &name, standard);
+            for code in 0..=255u8 {
+                let glyph = &mut table[usize::from(code)];
+                let resolved = unicode
+                    .unicode(&[code])
+                    .map(|text| fix_decoded_text(text, math_sym))
+                    .unwrap_or_else(|| {
+                        fix_decoded_text(Cow::Borrowed(glyph.text.as_str()), math_sym)
+                    });
+                if resolved.as_ref() != glyph.text.as_str() {
+                    glyph.text = resolved.into_owned();
+                }
+            }
+            table
+        });
 
         let cid_unicode = if composite
             && !unicode.has_unicode()
@@ -168,13 +185,15 @@ impl Font {
         } else {
             None
         };
-        Self {
+        let mut built = Self {
             name,
             bold,
             italic,
             ascent: ascent / 1000.0,
             descent: descent / 1000.0,
             vertical,
+            math_sym,
+            cached_space_width: 0.0,
             simple,
             unicode,
             encoding,
@@ -191,38 +210,35 @@ impl Font {
             default_vertical,
             identity,
             cid_unicode,
-        }
-    }
-
-    pub(crate) fn space_width(&self) -> f64 {
-        self.simple.as_ref().map_or_else(
+        };
+        built.cached_space_width = built.simple.as_ref().map_or_else(
             || {
-                let width = self.decode(&[0, 32]).width;
+                let width = built.decode(&[0, 32]).width;
                 // A missing CID 32 may resolve to the full-width default.
                 if width >= 850.0 { 250.0 } else { width }
             },
             |glyphs| glyphs[32].width,
-        )
+        );
+        built
+    }
+
+    pub(crate) fn space_width(&self) -> f64 {
+        self.cached_space_width
     }
 
     pub(crate) fn decode(&self, bytes: &[u8]) -> Decoded<'_> {
-        let math_sym = is_math_symbol_font(&self.name);
         if let Some(table) = &self.simple {
             let code = bytes[0];
             let glyph = &table[usize::from(code)];
-            let text = self
-                .unicode
-                .unicode(&bytes[..1])
-                .map(|text| fix_decoded_text(text, math_sym))
-                .unwrap_or_else(|| fix_decoded_text(glyph.text.as_str().into(), math_sym));
             return Decoded {
-                text,
+                text: Cow::Borrowed(glyph.text.as_str()),
                 width: glyph.width,
                 vertical_metric: [0.0; 3],
                 byte_len: 1,
                 word_space: code == 32,
             };
         }
+        let math_sym = self.math_sym;
         let byte_len = if self.identity {
             bytes.len().min(2)
         } else {

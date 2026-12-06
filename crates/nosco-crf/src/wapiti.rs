@@ -161,6 +161,10 @@ fn read_header(reader: &mut impl BufRead) -> Result<(CrfModel, usize, u64), CrfE
             observations: Default::default(),
             unigram: Default::default(),
             bigram: Default::default(),
+            static_uni: Vec::new(),
+            static_bi: Vec::new(),
+            dynamic_patterns: Vec::new(),
+            has_dynamic_bi: true,
         },
         active,
         observations,
@@ -343,6 +347,7 @@ fn compact(
         return Err(INVALID_TEXT);
     }
     model.observations.build_table()?;
+    model.finish_precompute();
     Ok(model)
 }
 

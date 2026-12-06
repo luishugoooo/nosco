@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use nosco_crf::DecodeScratch;
 use nosco_features::{
-    extract_affiliation_features, extract_citation_features, extract_date_features,
-    extract_name_citation_features, extract_name_header_features,
+    extract_affiliation_table, extract_citation_table, extract_date_table,
+    extract_name_citation_table, extract_name_header_table,
 };
 use nosco_lexicon::tokenizer::{tokenize, tokenize_spans, tokenize_with_spaces};
 use nosco_models::{Affiliation, BibItem, Date, Person};
@@ -30,11 +30,18 @@ impl<'a> TextInput<'a> {
         let mut offsets = Vec::with_capacity(tokens.len());
         let mut line_starts = Vec::with_capacity(tokens.len());
         for (start, end, _) in tokenize_spans(source) {
-            line_starts.push(last == 0 || source[last..start].contains(['\n', '\r', '\x0b', '\x0c', '\u{85}']));
+            line_starts.push(
+                last == 0 || source[last..start].contains(['\n', '\r', '\x0b', '\x0c', '\u{85}']),
+            );
             offsets.push(start..end);
             last = end;
         }
-        Self { source, tokens, offsets, line_starts }
+        Self {
+            source,
+            tokens,
+            offsets,
+            line_starts,
+        }
     }
 
     fn terms(&self) -> Vec<&str> {
@@ -46,8 +53,12 @@ impl<'a> TextInput<'a> {
     }
 
     fn filtered(&self, predicate: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
-        self.tokens.iter().zip(&self.offsets).filter(|(t, _)| predicate(t))
-            .map(|(_, range)| range.clone()).collect()
+        self.tokens
+            .iter()
+            .zip(&self.offsets)
+            .filter(|(t, _)| predicate(t))
+            .map(|(_, range)| range.clone())
+            .collect()
     }
 
     // Citation features split analyzer tokens at digit/letter boundaries.
@@ -82,18 +93,28 @@ fn visible(text: &str) -> bool {
 }
 
 fn date_tokens(text: &str) -> bool {
-    !text.trim().is_empty() && !text.starts_with("@IMAGE")
-        && ![".pbm", ".svg", ".jpg", ".png"].iter().any(|extension| text.contains(extension))
+    !text.trim().is_empty()
+        && !text.starts_with("@IMAGE")
+        && ![".pbm", ".svg", ".jpg", ".png"]
+            .iter()
+            .any(|extension| text.contains(extension))
 }
 
 fn day(value: &str) -> Option<u8> {
     let value = value.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    ["st", "nd", "rd", "th"].iter().find_map(|suffix| value.strip_suffix(suffix)).unwrap_or(value)
-        .parse::<u8>().ok().filter(|n| (1..=31).contains(n))
+    ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suffix| value.strip_suffix(suffix))
+        .unwrap_or(value)
+        .parse::<u8>()
+        .ok()
+        .filter(|n| (1..=31).contains(n))
 }
 
 fn month(value: &str) -> Option<u8> {
-    let text = value.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    let text = value
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
     let month = match text.as_str() {
         "jan" | "january" => 1,
         "feb" | "february" => 2,
@@ -163,9 +184,13 @@ impl Engine {
         self.parse_date_with(text, &mut DecodeScratch::new())
     }
 
-    pub(crate) fn parse_date_with(&self, text: &str, scratch: &mut DecodeScratch) -> Result<Vec<Date>, EngineError> {
+    pub(crate) fn parse_date_with(
+        &self,
+        text: &str,
+        scratch: &mut DecodeScratch,
+    ) -> Result<Vec<Date>, EngineError> {
         let input = TextInput::new(text);
-        let features = extract_date_features(&input.terms(), self.lexicon());
+        let features = extract_date_table(&input.terms(), self.lexicon());
         let labels = self.tag(ModelKind::Date, &features, scratch)?;
         let offsets = input.filtered(date_tokens);
         let mut dates = Vec::new();
@@ -176,12 +201,18 @@ impl Engine {
             let piece = input.text(span.rows.clone(), &offsets);
             let start = offsets[span.rows.start].start;
             let end = offsets[span.rows.end - 1].end;
-            while iso_dates.peek().is_some_and(|c| c.get(0).unwrap().end() <= start) {
+            while iso_dates
+                .peek()
+                .is_some_and(|c| c.get(0).unwrap().end() <= start)
+            {
                 push_date(&mut dates, &mut date, text, range.clone());
                 let captures = iso_dates.next().unwrap();
                 dates.push(iso_date(&captures));
             }
-            if iso_dates.peek().is_some_and(|c| c.get(0).unwrap().start() < end) {
+            if iso_dates
+                .peek()
+                .is_some_and(|c| c.get(0).unwrap().start() < end)
+            {
                 continue;
             }
             let (normalized, repeated) = match span.tag {
@@ -194,8 +225,11 @@ impl Engine {
                 continue;
             }
             if range.end > range.start
-                && (repeated || text[range.end..start].contains([';', '\n'])
-                    || text[range.end..start].split_whitespace().any(|word| word.eq_ignore_ascii_case("and")))
+                && (repeated
+                    || text[range.end..start].contains([';', '\n'])
+                    || text[range.end..start]
+                        .split_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case("and")))
             {
                 push_date(&mut dates, &mut date, text, range.clone());
             }
@@ -223,7 +257,12 @@ impl Engine {
         self.parse_names(text, ModelKind::NameCitation, &mut DecodeScratch::new())
     }
 
-    pub(crate) fn parse_names(&self, text: &str, kind: ModelKind, scratch: &mut DecodeScratch) -> Result<Vec<Person>, EngineError> {
+    pub(crate) fn parse_names(
+        &self,
+        text: &str,
+        kind: ModelKind,
+        scratch: &mut DecodeScratch,
+    ) -> Result<Vec<Person>, EngineError> {
         let mut people = Vec::new();
         let mut start = 0;
         for orcid in ORCID.captures_iter(text).filter(|cap| valid_orcid(&cap[1])) {
@@ -245,16 +284,28 @@ impl Engine {
     }
 
     fn name_list(
-        &self, text: &str, kind: ModelKind, scratch: &mut DecodeScratch, people: &mut Vec<Person>,
+        &self,
+        text: &str,
+        kind: ModelKind,
+        scratch: &mut DecodeScratch,
+        people: &mut Vec<Person>,
     ) -> Result<(), EngineError> {
-        for chunk in NAME_SEPARATOR.split(text).map(clean).filter(|s| !s.is_empty()) {
+        for chunk in NAME_SEPARATOR
+            .split(text)
+            .map(clean)
+            .filter(|s| !s.is_empty())
+        {
             self.name_chunk(chunk, kind, scratch, people)?;
         }
         Ok(())
     }
 
     fn name_chunk(
-        &self, chunk: &str, kind: ModelKind, scratch: &mut DecodeScratch, people: &mut Vec<Person>,
+        &self,
+        chunk: &str,
+        kind: ModelKind,
+        scratch: &mut DecodeScratch,
+        people: &mut Vec<Person>,
     ) -> Result<(), EngineError> {
         let normalized_chunk: String = chunk
             .chars()
@@ -280,8 +331,8 @@ impl Engine {
         let spaced = tokenize_with_spaces(&prepared);
         let terms: Vec<_> = spaced.iter().map(String::as_str).collect();
         let features = match kind {
-            ModelKind::NameHeader => extract_name_header_features(&terms, &[], self.lexicon()),
-            _ => extract_name_citation_features(&terms, self.lexicon()),
+            ModelKind::NameHeader => extract_name_header_table(&terms, &[], self.lexicon()),
+            _ => extract_name_citation_table(&terms, self.lexicon()),
         };
         let labels = self.tag(kind, &features, scratch)?;
         let offsets = input.filtered(visible);
@@ -302,7 +353,10 @@ impl Engine {
                 person.corresp |= value.contains('*');
                 continue;
             }
-            let is_name = matches!(span.tag, "<title>" | "<forename>" | "<middlename>" | "<surname>" | "<suffix>");
+            let is_name = matches!(
+                span.tag,
+                "<title>" | "<forename>" | "<middlename>" | "<surname>" | "<suffix>"
+            );
             if !is_name {
                 continue;
             }
@@ -316,8 +370,10 @@ impl Engine {
             }
             let new_person = match span.tag {
                 "<title>" => has_name(&person),
-                "<forename>" => person.first_name.is_some()
-                    || (person.last_name.is_some() && !person.affiliation_markers.is_empty()),
+                "<forename>" => {
+                    person.first_name.is_some()
+                        || (person.last_name.is_some() && !person.affiliation_markers.is_empty())
+                }
                 "<surname>" => person.last_name.is_some(),
                 _ => false,
             };
@@ -352,10 +408,14 @@ impl Engine {
         Ok(output)
     }
 
-    pub(crate) fn parse_affiliations_with(&self, text: &str, scratch: &mut DecodeScratch) -> Result<Vec<Affiliation>, EngineError> {
+    pub(crate) fn parse_affiliations_with(
+        &self,
+        text: &str,
+        scratch: &mut DecodeScratch,
+    ) -> Result<Vec<Affiliation>, EngineError> {
         let input = TextInput::new(text);
         let terms = input.terms();
-        let features = extract_affiliation_features(&terms, &input.line_starts, self.lexicon());
+        let features = extract_affiliation_table(&terms, &input.line_starts, self.lexicon());
         let labels = self.tag(ModelKind::AffiliationAddress, &features, scratch)?;
         let mut output = Vec::new();
         let offsets =
@@ -372,7 +432,8 @@ impl Engine {
             }
             let end = offsets[span.rows.end - 1].end;
             let newline = text[previous_end..range.start].contains('\n');
-            let explicit_marker = AFFILIATION_LINE_MARKER.captures(raw)
+            let explicit_marker = AFFILIATION_LINE_MARKER
+                .captures(raw)
                 .is_some_and(|c| clean(c.get(0).unwrap().as_str()) == clean(raw))
                 || (raw.chars().all(is_affiliation_symbol) && newline);
             let new_group = match span.tag {
@@ -381,9 +442,13 @@ impl Engine {
                 "<laboratory>" => !affiliation.laboratories.is_empty(),
                 _ => false,
             };
-            let address_complete = affiliation.address.as_ref().is_some_and(|a| a.country.is_some());
-            if (new_group && (newline || address_complete)) || ((span.tag == "<marker>" || explicit_marker)
-                && (newline || affiliation.marker.is_some()))
+            let address_complete = affiliation
+                .address
+                .as_ref()
+                .is_some_and(|a| a.country.is_some());
+            if (new_group && (newline || address_complete))
+                || ((span.tag == "<marker>" || explicit_marker)
+                    && (newline || affiliation.marker.is_some()))
             {
                 push_affiliation(&mut output, &mut affiliation, &text[raw_start..range.start]);
                 raw_start = range.start;
@@ -416,11 +481,18 @@ impl Engine {
         }
         push_affiliation(&mut output, &mut affiliation, &text[raw_start..]);
         if output.is_empty() && !clean(text).is_empty() {
-            output.push(Affiliation { raw_affiliation: Some(compact(text)), ..Default::default() });
+            output.push(Affiliation {
+                raw_affiliation: Some(compact(text)),
+                ..Default::default()
+            });
         }
         for aff in &mut output {
             if let Some(address) = aff.address.as_mut() {
-                address.country_code = address.country.as_deref().and_then(|country| self.lexicon().country_code(country)).map(str::to_owned);
+                address.country_code = address
+                    .country
+                    .as_deref()
+                    .and_then(|country| self.lexicon().country_code(country))
+                    .map(str::to_owned);
             }
         }
         Ok(output)
@@ -430,12 +502,19 @@ impl Engine {
         self.parse_citation_with(text, &mut DecodeScratch::new())
     }
 
-    pub(crate) fn parse_citation_with(&self, text: &str, scratch: &mut DecodeScratch) -> Result<BibItem, EngineError> {
+    pub(crate) fn parse_citation_with(
+        &self,
+        text: &str,
+        scratch: &mut DecodeScratch,
+    ) -> Result<BibItem, EngineError> {
         let input = TextInput::new(text);
-        let features = extract_citation_features(&input.terms(), &[], self.lexicon());
+        let features = extract_citation_table(&input.terms(), &[], self.lexicon());
         let labels = self.tag(ModelKind::Citation, &features, scratch)?;
         let offsets = input.citation_offsets();
-        let mut item = BibItem { raw_citation: compact(text), ..Default::default() };
+        let mut item = BibItem {
+            raw_citation: compact(text),
+            ..Default::default()
+        };
         let mut authors = None;
         let mut editors = None;
         let mut date = None;
@@ -504,9 +583,15 @@ impl Engine {
                 .take()
                 .map(|text| repair_metadata_text(text, self.lexicon()));
         }
-        if let Some(parts) = item.page_range.as_deref().and_then(|pages| PAGES.captures(pages)) {
+        if let Some(parts) = item
+            .page_range
+            .as_deref()
+            .and_then(|pages| PAGES.captures(pages))
+        {
             item.first_page = Some(parts[1].to_owned());
-            item.last_page = parts.get(2).map(|part| expand_page(&parts[1], part.as_str()));
+            item.last_page = parts
+                .get(2)
+                .map(|part| expand_page(&parts[1], part.as_str()));
             item.page_range = parts.get(0).map(|part| part.as_str().to_owned());
         }
         let identifier_text = publication_number.as_deref().unwrap_or_default();
@@ -526,7 +611,7 @@ impl Engine {
 
 fn expand_page(first: &str, last: &str) -> String {
     if last.len() < first.len() && last.bytes().all(|b| b.is_ascii_digit()) && first.is_ascii() {
-        let candidate = format!("{}{last}", &first[..first.len()-last.len()]);
+        let candidate = format!("{}{last}", &first[..first.len() - last.len()]);
         if candidate.as_str() >= first {
             return candidate;
         }
@@ -535,7 +620,12 @@ fn expand_page(first: &str, last: &str) -> String {
 }
 
 fn iso_date(captures: &regex::Captures<'_>) -> Date {
-    Date { year: year(&captures[1]), month: month(&captures[2]), day: day(&captures[3]), raw: captures[0].to_owned() }
+    Date {
+        year: year(&captures[1]),
+        month: month(&captures[2]),
+        day: day(&captures[3]),
+        raw: captures[0].to_owned(),
+    }
 }
 
 fn push_date(dates: &mut Vec<Date>, date: &mut Date, text: &str, range: Range<usize>) {
@@ -547,7 +637,8 @@ fn push_date(dates: &mut Vec<Date>, date: &mut Date, text: &str, range: Range<us
 
 fn is_credential_only(value: &str) -> bool {
     let mut any = false;
-    for part in value.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '(' | ')')) {
+    for part in value.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '(' | ')'))
+    {
         let token: String = part
             .chars()
             .filter(|c| c.is_alphanumeric())
@@ -623,16 +714,33 @@ fn push_person(people: &mut Vec<Person>, person: &mut Person, raw: &str) {
 }
 
 fn fix_inverted(chunk: &str, people: &mut [Person]) {
-    let Some((surname, initials)) = chunk.split_once(',') else { return };
+    let Some((surname, initials)) = chunk.split_once(',') else {
+        return;
+    };
     if !INITIALS.is_match(initials.trim()) || surname.split_whitespace().count() > 3 {
         return;
     }
-    let Some(person) = people.last_mut() else { return };
-    if person.raw_name.as_deref().is_none_or(|name| !chunk.contains(name)) {
+    let Some(person) = people.last_mut() else {
+        return;
+    };
+    if person
+        .raw_name
+        .as_deref()
+        .is_none_or(|name| !chunk.contains(name))
+    {
         return;
     }
-    let mut initials = initials.trim().chars().filter(|ch| ch.is_uppercase())
-        .map(|ch| if chunk.ends_with('.') { format!("{ch}.") } else { ch.to_string() });
+    let mut initials = initials
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_uppercase())
+        .map(|ch| {
+            if chunk.ends_with('.') {
+                format!("{ch}.")
+            } else {
+                ch.to_string()
+            }
+        });
     person.last_name = Some(surname.trim().to_owned());
     person.first_name = initials.next();
     person.middle_name = append_initials(initials);
@@ -645,7 +753,9 @@ fn append_initials(initials: impl Iterator<Item = String>) -> Option<String> {
 }
 
 fn push_affiliation(output: &mut Vec<Affiliation>, aff: &mut Affiliation, raw: &str) {
-    if !aff.institutions.is_empty() || !aff.departments.is_empty() || !aff.laboratories.is_empty()
+    if !aff.institutions.is_empty()
+        || !aff.departments.is_empty()
+        || !aff.laboratories.is_empty()
         || aff.address.as_ref().is_some_and(|a| !a.is_empty())
     {
         aff.raw_affiliation = Some(compact(clean(raw)));
@@ -695,7 +805,7 @@ mod tests {
         let source = "Ⅳ12A9";
         let input = TextInput::new(source);
         let offsets = input.citation_offsets();
-        let features = extract_citation_features(&input.terms(), &[], &Default::default());
+        let features = extract_citation_table(&input.terms(), &[], &Default::default());
         assert_eq!(features.len(), offsets.len());
         assert_eq!(
             offsets
@@ -708,7 +818,13 @@ mod tests {
 
     #[test]
     fn normalizes_month_day_and_year() {
-        for (i, value) in ["Jan", "February", "MAR.", "April", "may", "Jun", "July", "Aug", "Sept", "10", "Nov", "December"].into_iter().enumerate() {
+        for (i, value) in [
+            "Jan", "February", "MAR.", "April", "may", "Jun", "July", "Aug", "Sept", "10", "Nov",
+            "December",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(month(value), Some(i as u8 + 1));
         }
         assert_eq!(month("13"), None);
