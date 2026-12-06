@@ -1,5 +1,6 @@
 mod eval;
 mod schema;
+mod serve;
 
 use std::collections::HashMap;
 use std::fs;
@@ -180,6 +181,15 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         iterations: usize,
     },
+    /// Run a persistent NDJSON worker over stdin/stdout sharing lazily-loaded models across requests.
+    Serve {
+        /// Optional path to compact asset pack directory (falls back to NOSCO_MODELS).
+        #[arg(long, short)]
+        models: Option<PathBuf>,
+        /// Number of parallel worker threads (defaults to Rayon default).
+        #[arg(long, short)]
+        jobs: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -313,6 +323,7 @@ fn main() -> Result<()> {
             jobs,
             iterations,
         } => cmd_bench(&input, &models, mode, jobs, iterations),
+        Command::Serve { models, jobs } => serve::run_serve(models, jobs),
     }
 }
 

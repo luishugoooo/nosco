@@ -2,7 +2,7 @@ use std::{ops::Range, sync::LazyLock};
 
 use nosco_crf::DecodeScratch;
 use nosco_features::{
-    FulltextInput, Geometry, ReferenceCallout, extract_fulltext_input_with_geometry,
+    FulltextTableInput, Geometry, ReferenceCallout, extract_fulltext_table_with_geometry,
 };
 use nosco_models::{
     BodyElement, Callout, CalloutKind, Document, Figure, Formula, Paragraph, Section, Table,
@@ -53,7 +53,7 @@ impl Engine {
                 first_author: item.authors.first().and_then(|p| p.last_name.as_deref()),
             })
             .collect();
-        let input = extract_fulltext_input_with_geometry(geometry, indices, &references);
+        let input = extract_fulltext_table_with_geometry(geometry, indices, &references);
         let labels = self.tag(ModelKind::Fulltext, &input.features, scratch)?;
         let mut sections = Vec::new();
         let mut section = Section::default();
@@ -203,12 +203,12 @@ impl Engine {
     fn extract_object(
         &self,
         layout: &LayoutDocument,
-        input: &FulltextInput,
+        input: &FulltextTableInput,
         indices: &[usize],
         kind: ModelKind,
         scratch: &mut DecodeScratch,
     ) -> Result<DisplayObject, EngineError> {
-        let labels = self.tag(kind, &input.select(indices), scratch)?;
+        let labels = self.tag(kind, &input.select_view(indices), scratch)?;
         let mut object = DisplayObject::default();
         for span in spans(&labels) {
             let indices = &indices[span.rows];

@@ -1065,7 +1065,14 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["46. left1", "left2", "47. left3", "68. right1", "right2", "69. right3"]
+            [
+                "46. left1",
+                "left2",
+                "47. left3",
+                "68. right1",
+                "right2",
+                "69. right3"
+            ]
         );
     }
 

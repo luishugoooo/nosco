@@ -14,8 +14,8 @@ use std::{
 
 use nosco_crf::DecodeScratch;
 use nosco_features::{
-    Geometry, extract_header_features, extract_reference_segmenter_input,
-    extract_segmentation_input_with_geometry,
+    Geometry, extract_header_table, extract_reference_segmenter_table,
+    extract_segmentation_table_with_geometry,
 };
 use nosco_models::{
     Affiliation, BibItem, Document, ExtractionStatus, ExtractionSummary, Footnote, Header, Person,
@@ -322,7 +322,7 @@ impl Engine {
                 })
                 .into());
         }
-        let input = extract_segmentation_input_with_geometry(geometry, self.lexicon());
+        let input = extract_segmentation_table_with_geometry(geometry, self.lexicon());
         let labels = self.tag(ModelKind::Segmentation, &input.features, scratch)?;
         let mut zones = vec![Zone::Other; layout.lines.len()];
         let mut starts = vec![false; layout.lines.len()];
@@ -437,7 +437,7 @@ impl Engine {
         let indices = segments.header_indices();
         let labels = self.tag(
             ModelKind::Header,
-            &extract_header_features(layout, &indices, self.lexicon()),
+            &extract_header_table(layout, &indices, self.lexicon()),
             scratch,
         )?;
         let mut header = Header::default();
@@ -787,7 +787,7 @@ impl Engine {
     ) -> Result<Vec<BibItem>, EngineError> {
         let layout = segments.layout;
         let indices = segments.indices(Zone::References);
-        let input = extract_reference_segmenter_input(layout, &indices, self.lexicon());
+        let input = extract_reference_segmenter_table(layout, &indices, self.lexicon());
         let labels = self.tag(ModelKind::ReferenceSegmenter, &input.features, scratch)?;
         let mut chunks = Vec::new();
         let mut chunk = ReferenceChunk::default();

@@ -145,6 +145,10 @@ pub(crate) fn normalized_tokens(text: &str) -> impl Iterator<Item = (&str, bool)
 }
 
 pub(crate) fn is_separator(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii() {
+        return ASCII_DELIMITERS[bytes[0] as usize];
+    }
     // Java's matcher uses String.indexOf, so it also skips contiguous delimiter sequences.
     DELIMITERS.contains(token)
 }

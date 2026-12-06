@@ -6,6 +6,7 @@ license.workspace = true
 description = "Exact GROBID feature extractors for all 11 scholarly document CRF models"
 
 [dependencies]
+nosco-crf.workspace = true
 nosco-lexicon.workspace = true
 nosco-pdf.workspace = true
 regex.workspace = true

@@ -9,6 +9,7 @@ description = "Pure-Rust PDF parser, font/CMap decoder, and academic layout anal
 flate2.workspace = true
 lopdf.workspace = true
 quick-xml.workspace = true
+rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true

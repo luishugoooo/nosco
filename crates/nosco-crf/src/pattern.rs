@@ -61,6 +61,12 @@ impl Pattern {
         &self.source
     }
 
+    pub(crate) fn is_static(&self) -> bool {
+        self.items
+            .iter()
+            .all(|item| matches!(item, Item::Literal(_)))
+    }
+
     /// Replace the contents of the scratch buffer with the observation bytes
     /// for the given row. The output may contain a partial UTF-8 code point
     /// because Wapiti's regex engine matches bytes.
@@ -70,7 +76,7 @@ impl Pattern {
         at: usize,
         output: &mut Vec<u8>,
     ) -> Result<(), CrfError> {
-        self.format(rows.len(), at, 0, output, |row, col| {
+        self.format(rows.len(), at, 0, false, output, |row, col| {
             rows.get(row)?.get(col).copied()
         })
     }
@@ -80,6 +86,7 @@ impl Pattern {
         len: usize,
         at: usize,
         prefix_len: usize,
+        nul_free: bool,
         output: &mut Vec<u8>,
         get: impl Fn(usize, usize) -> Option<&'a str>,
     ) -> Result<(), CrfError> {
@@ -117,7 +124,11 @@ impl Pattern {
                         let row = row as usize;
                         let value =
                             get(row, column).ok_or(CrfError::MissingColumn { row, column })?;
-                        c_bytes(value)
+                        if nul_free {
+                            value.as_bytes()
+                        } else {
+                            c_bytes(value)
+                        }
                     };
                     let value: &[u8] = match command {
                         Command::Copy => token,

@@ -26,7 +26,10 @@ pub(crate) fn spans<'a>(labels: &[&'a str]) -> impl Iterator<Item = Span<'a>> {
         while labels.get(end).is_some_and(|&label| label == tag) {
             end += 1;
         }
-        Some(Span { tag, rows: start..end })
+        Some(Span {
+            tag,
+            rows: start..end,
+        })
     })
 }
 
@@ -65,8 +68,14 @@ pub(crate) struct Rendered {
 }
 
 fn join_hyphen(left: &str, right: &str, lexicon: &Lexicon) -> bool {
-    let left = left.rsplit(|c: char| !c.is_alphabetic()).next().unwrap_or("");
-    let right = right.split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+    let left = left
+        .rsplit(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("");
+    let right = right
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("");
     if left.is_empty() || !right.starts_with(char::is_lowercase) {
         return false;
     }
@@ -87,12 +96,57 @@ fn join_hyphen(left: &str, right: &str, lexicon: &Lexicon) -> bool {
     let left_lower = left.to_ascii_lowercase();
     let known_prefix = matches!(
         left_lower.as_str(),
-        "pre" | "non" | "sub" | "co" | "re" | "self" | "well" | "anti" | "multi" | "semi"
-            | "inter" | "intra" | "trans" | "cross" | "post" | "over" | "under" | "mid"
-            | "bio" | "geo" | "neuro" | "micro" | "macro" | "auto" | "quasi" | "pseudo"
-            | "meta" | "hyper" | "super" | "ultra" | "ex" | "pro" | "de" | "bi" | "tri"
-            | "un" | "high" | "low" | "long" | "short" | "full" | "half" | "one" | "two"
-            | "three" | "four" | "single" | "double" | "triple" | "large" | "small"
+        "pre"
+            | "non"
+            | "sub"
+            | "co"
+            | "re"
+            | "self"
+            | "well"
+            | "anti"
+            | "multi"
+            | "semi"
+            | "inter"
+            | "intra"
+            | "trans"
+            | "cross"
+            | "post"
+            | "over"
+            | "under"
+            | "mid"
+            | "bio"
+            | "geo"
+            | "neuro"
+            | "micro"
+            | "macro"
+            | "auto"
+            | "quasi"
+            | "pseudo"
+            | "meta"
+            | "hyper"
+            | "super"
+            | "ultra"
+            | "ex"
+            | "pro"
+            | "de"
+            | "bi"
+            | "tri"
+            | "un"
+            | "high"
+            | "low"
+            | "long"
+            | "short"
+            | "full"
+            | "half"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "single"
+            | "double"
+            | "triple"
+            | "large"
+            | "small"
     );
     !left_in && left.len() >= 3 && !known_prefix && right.len() >= 3
 }
@@ -167,7 +221,13 @@ fn render_with_hyphens(
 }
 
 pub(crate) fn bbox(value: BoundingBox) -> BBox {
-    BBox { page: value.page, x: value.x, y: value.y, width: value.width, height: value.height }
+    BBox {
+        page: value.page,
+        x: value.x,
+        y: value.y,
+        width: value.width,
+        height: value.height,
+    }
 }
 
 pub(crate) fn bboxes(doc: &LayoutDocument, indices: &[usize]) -> Vec<BBox> {
@@ -177,7 +237,9 @@ pub(crate) fn bboxes(doc: &LayoutDocument, indices: &[usize]) -> Vec<BBox> {
     for &i in indices {
         let token = &doc.tokens[i];
         let key = (token.page, token.line_idx);
-        if line != Some(key) && let Some(previous) = bounds.take() {
+        if line != Some(key)
+            && let Some(previous) = bounds.take()
+        {
             boxes.push(bbox(previous));
         }
         bounds = Some(bounds.map_or(token.bbox, |previous| previous.union(&token.bbox)));
@@ -193,10 +255,21 @@ pub(crate) mod tests {
 
     pub(crate) fn test_token(text: &str) -> LayoutToken {
         LayoutToken {
-            text: text.into(), page: 1, bbox: BoundingBox::new(1, 0.0, 0.0, 0.0, 0.0),
-            font_name: String::new(), font_size: 10.0, bold: false, italic: false,
-            subscript: false, superscript: false, color: (0, 0, 0), rotated: false,
-            space_after: false, new_line_after: false, block_idx: 0, line_idx: 0,
+            text: text.into(),
+            page: 1,
+            bbox: BoundingBox::new(1, 0.0, 0.0, 0.0, 0.0),
+            font_name: String::new(),
+            font_size: 10.0,
+            bold: false,
+            italic: false,
+            subscript: false,
+            superscript: false,
+            color: (0, 0, 0),
+            rotated: false,
+            space_after: false,
+            new_line_after: false,
+            block_idx: 0,
+            line_idx: 0,
         }
     }
 
@@ -260,19 +333,25 @@ pub(crate) mod tests {
     fn beginning_labels_split_even_for_the_same_tag() {
         let labels = ["<a>", "<a>", "I-<a>", "<a>", "I-<b>", "<a>"];
         let result: Vec<_> = spans(&labels).map(|s| (s.tag, s.rows)).collect();
-        assert_eq!(result, [("<a>", 0..2), ("<a>", 2..4), ("<b>", 4..5), ("<a>", 5..6)]);
+        assert_eq!(
+            result,
+            [("<a>", 0..2), ("<a>", 2..4), ("<b>", 4..5), ("<a>", 5..6)]
+        );
     }
 
     #[test]
     fn line_end_hyphens_rejoin_without_inserting_a_space() {
         let doc = LayoutDocument {
             tokens: ["An", "algo", "-", "rithm", "for", "well-", "Known"]
-                .into_iter().enumerate().map(|(i, text)| LayoutToken {
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| LayoutToken {
                     text: text.into(),
                     space_after: matches!(i, 0 | 3 | 4),
                     new_line_after: matches!(i, 2 | 5),
                     ..test_token(text)
-                }).collect(),
+                })
+                .collect(),
             ..Default::default()
         };
         let value = render(&doc, &[0, 1, 2, 3, 4, 5, 6], &Lexicon::empty(), false);
