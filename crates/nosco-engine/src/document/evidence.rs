@@ -72,6 +72,13 @@ pub fn inspect_layout(layout: &LayoutDocument, file_stem: Option<&str>) -> Inspe
             .filter(|name| plausible_metadata_author(name))
             .map(|name| raw_person(name))
             .collect();
+        // A partial byline must not truncate a more complete creator list.
+        if let Some(page) = segments.frontmatter.primary()
+            && let Some(byline) = byline::find(segments.frontmatter.text(page))
+            && byline.rows.len() >= header.authors.len()
+        {
+            header.authors = byline.rows.into_iter().map(|(person, _)| person).collect();
+        }
         if header.authors.is_empty()
             && let Some(names) = layout
                 .metadata
