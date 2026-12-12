@@ -1,3 +1,4 @@
+mod byline;
 mod evidence;
 mod frontmatter;
 
@@ -435,7 +436,7 @@ impl Engine {
     ) -> Result<Header, EngineError> {
         let layout = segments.layout;
         let indices = segments.header_indices();
-        let labels = self.tag(
+        let mut labels = self.tag(
             ModelKind::Header,
             &extract_header_table(layout, &indices, self.lexicon()),
             scratch,
@@ -449,6 +450,16 @@ impl Engine {
         let mut venue_spans = Vec::new();
         let mut title_page = None;
         let raw = render(layout, &indices, self.lexicon(), true);
+
+        // Keep the entire byline together. The header model can label
+        // names between two universities as part of the affiliation.
+        let mut byline_rows = Vec::new();
+        if let Some(byline) = byline::find(&raw.text) {
+            let start = raw.offsets.partition_point(|r| r.end <= byline.range.start);
+            let end = raw.offsets.partition_point(|r| r.start < byline.range.end);
+            labels[start..end].fill("<byline>");
+            byline_rows = byline.rows;
+        }
 
         for span in spans(&labels) {
             let first_row = span.rows.start;
@@ -490,6 +501,20 @@ impl Engine {
                         title_page = Some(page);
                         append(&mut header.title, clean(cleaned));
                     }
+                }
+                "<byline>" => {
+                    let start = header.authors.len();
+                    for (person, affiliation) in byline_rows.drain(..) {
+                        header.authors.push(person);
+                        header
+                            .affiliations
+                            .extend(self.parse_affiliations_with(affiliation, scratch)?);
+                    }
+                    author_positions.extend(author_boxes(
+                        layout,
+                        selected,
+                        &header.authors[start..],
+                    ));
                 }
                 "<author>" => {
                     let names = render_author_tokens(layout, selected, self.lexicon());
@@ -2185,6 +2210,50 @@ mod tests {
             });
         }
         layout
+    }
+
+    #[test]
+    fn recovers_uppercase_authors_beside_their_affiliations() {
+        let layout = page_layout(&[&[
+            "Research Note",
+            "Do Incumbents Still Enjoy a Financial Advantage?",
+            "ANDREW C. W. MYERS",
+            "Stanford University, United States",
+            "MARIA SILFA The Ohio State University, United States",
+            "ALEXANDER FOUIRNAIES University of Chicago, United States",
+            "ANDREW B. HALL",
+            "Stanford University, United States",
+            "Abstract. We examine the finances of incumbents and their challengers.",
+        ]]);
+        let header = inspect_layout(&layout, None).header;
+        assert_eq!(
+            header
+                .authors
+                .iter()
+                .map(Person::full_name)
+                .collect::<Vec<_>>(),
+            [
+                "Andrew C. W. Myers",
+                "Maria Silfa",
+                "Alexander Fouirnaies",
+                "Andrew B. Hall"
+            ]
+        );
+        assert_eq!(
+            header.authors[0].raw_name.as_deref(),
+            Some("ANDREW C. W. MYERS")
+        );
+        assert_eq!(header.authors[0].middle_name.as_deref(), Some("C. W."));
+        if let Some(models) = std::env::var_os("NOSCO_MODELS") {
+            let engine = Engine::load_for_header(Path::new(&models)).unwrap();
+            let modeled = engine.process_header_layout(&layout).unwrap();
+            assert_eq!(modeled.authors, header.authors);
+            assert_eq!(modeled.affiliations.len(), 4);
+            assert_eq!(
+                modeled.affiliations[1].raw_affiliation.as_deref(),
+                Some("The Ohio State University, United States")
+            );
+        }
     }
 
     #[test]
