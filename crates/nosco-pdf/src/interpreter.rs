@@ -914,6 +914,29 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn actual_text_from_bdc(
+        &self,
+        resources: Option<&'a Dictionary>,
+        args: &[Object],
+    ) -> Option<String> {
+        let props = match args.get(1)? {
+            Object::Dictionary(dict) => dict,
+            Object::Name(name) => self
+                .resource(resources, b"Properties", name)?
+                .as_dict()
+                .ok()?,
+            Object::Reference(id) => self.doc.get_object(*id).ok()?.as_dict().ok()?,
+            _ => return None,
+        };
+        let raw = entry(self.doc, props, b"ActualText")?;
+        let decoded = lopdf::decode_text_string(raw).ok()?;
+        let text: String = decoded
+            .chars()
+            .filter(|&ch| !matches!(ch, '\u{0008}' | '\u{00AD}' | '\u{200B}' | '\u{FEFF}'))
+            .collect();
+        Some(text)
+    }
+
     fn resource(
         &self,
         resources: Option<&'a Dictionary>,
@@ -948,6 +971,9 @@ impl<'a> Interpreter<'a> {
         let mut position = Position::default();
         let mut path = Path::default();
         let mut clipping = false;
+        // Keep marked content local to each stream. A form may contribute
+        // glyphs to its caller's span, but cannot close the caller's markers.
+        let mut marked = Vec::new();
         for operation in Content::decode_iter(data) {
             let operation = operation.map_err(|error| error.to_string())?;
             let args = operation.operands.as_slice();
@@ -1122,6 +1148,28 @@ impl<'a> Interpreter<'a> {
                     }
                     path.clear();
                     clipping = false;
+                }
+                "BMC" => marked.push(None),
+                "BDC" => marked.push(
+                    self.actual_text_from_bdc(resources, args)
+                        .map(|text| (self.glyphs.len(), text)),
+                ),
+                "EMC" => {
+                    // Replace only complete spans. Keep the original text position
+                    // advances and the union of the painted glyphs' bounds.
+                    if let Some(Some((start, text))) = marked.pop() {
+                        if text.is_empty() {
+                            self.glyphs.truncate(start);
+                        } else if let Some((first, rest)) = self.glyphs[start..].split_first_mut() {
+                            first.text = text.as_str().into();
+                            for glyph in rest {
+                                first.bbox = first.bbox.union(&glyph.bbox);
+                                first.start = first.start.min(glyph.start);
+                                first.end = first.end.max(glyph.end);
+                            }
+                            self.glyphs.truncate(start + 1);
+                        }
+                    }
                 }
                 _ => {}
             }

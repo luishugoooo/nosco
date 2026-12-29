@@ -32,7 +32,10 @@ pub(super) static NUMBERED_SECTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:\d{1,2}(?:\.\d+)+\.?\s+|\d{1,2}\.\s+|\d+(?:\.\d+)*\.?\s+(?:introduction|background|methods?|methodology|related work|experiments|results|discussion|conclusions?|abstract|overview|preliminaries)\b)").unwrap()
 });
 static TITLE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:working paper number\s+\d+|working paper series|iab-kurzbericht|this page intentionally left blank|mit architecture|university of copenhagen|online appendix|appendix|supporting information|supplementary (?:materials?|information|data|appendix|file))[.\s]*$").unwrap()
+    Regex::new(r"(?i)^(?:working paper number\s+\d+|working paper series|iab-kurzbericht|this page intentionally left blank|mit architecture|university of copenhagen|online appendix|appendix|supporting information|supplementary (?:materials?|information|data|appendix|file)|review article|original research|research article|open access|short communication|letter to the editor|brief report|perspective|commentary|corrigendum|erratum|editorial|technical note|front matter|preprint|article)[.\s]*$").unwrap()
+});
+static AFFILIATION_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[1-9]\s*(?:the\s+)?(?:university|universit[äé]|institute|college|school|department|faculty|hospital|lab(?:oratory)?|center|centre)\b.*\b[2-9]\s*\p{Lu}").unwrap()
 });
 static USENIX_SPONSOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bopen access to the proceedings of the\b").unwrap());
@@ -527,9 +530,12 @@ pub(super) fn repository_cover(text: &str) -> bool {
         "this is the author's version",
         "this is the author’s version",
         "downloaded from the institutional repository",
+        "citation for published version",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
+        || (text.contains("document version")
+            && (text.contains("link to publication in") || text.contains("take down policy")))
         || (lead.contains("electronic copy available at") && lead.contains("ssrn"))
         || (text.contains("hal id:") && text.contains("submitted on"))
         || (text.contains("stable url:")
@@ -587,8 +593,15 @@ pub(super) fn plausible_venue(text: &str) -> bool {
     !text.trim().is_empty() && !access_notice(text) && !VENUE_BOILERPLATE.is_match(text)
 }
 
+pub(super) static ANONYMOUS_SUBMISSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s+)(?i:anonymous)(?:\s+[A-Z0-9-]{2,}){0,2}\s+(?i:submission)\s*$").unwrap()
+});
+
 pub(super) fn clean_title(text: &str) -> &str {
     let text = USENIX_SPONSOR
+        .find(text)
+        .map_or(text, |marker| &text[..marker.start()]);
+    let text = ANONYMOUS_SUBMISSION
         .find(text)
         .map_or(text, |marker| &text[..marker.start()]);
     strip_series_prefix(text.trim())
@@ -768,12 +781,15 @@ pub(super) fn repeated_title(text: &str) -> bool {
 
 pub(super) fn plausible_title(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
+    let replacement_count = text.chars().filter(|&c| c == '\u{fffd}').count();
+    let alpha_count = text.chars().filter(|c| c.is_alphabetic()).count();
     (3..=340).contains(&text.chars().count())
-        && text.chars().any(char::is_alphabetic)
+        && alpha_count > 0
         && !NUMBERED_SECTION.is_match(text.trim())
         && !TITLE_PLACEHOLDER.is_match(text.trim())
+        && !AFFILIATION_TITLE.is_match(text.trim())
         && !METADATA_PLACEHOLDER.is_match(text.trim())
-        && !text.contains('�')
+        && (replacement_count == 0 || (replacement_count <= 2 && alpha_count >= 12))
         && !COVER_LABEL.is_match(text)
         && !corrupted_title(text)
         && !clean_title(text).is_empty()
@@ -1408,6 +1424,19 @@ pub(super) fn arxiv_date(id: &str) -> Option<Date> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_submission_is_not_part_of_the_title() {
+        assert_eq!(
+            clean_title("Methods for Language Modeling Anonymous ACL submission"),
+            "Methods for Language Modeling"
+        );
+        assert!(ANONYMOUS_SUBMISSION.is_match("Anonymous ACL submission"));
+        assert_eq!(
+            clean_title("Anonymous Submission Systems"),
+            "Anonymous Submission Systems"
+        );
+    }
 
     #[test]
     fn rejects_embedded_production_titles() {

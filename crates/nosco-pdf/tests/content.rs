@@ -421,3 +421,30 @@ fn windows_pages_recovers_bad_content_and_reads_catalog_metadata() {
     );
     assert_eq!(extract_from_bytes(&data).unwrap().pages.len(), 3);
 }
+
+#[test]
+fn actual_text_replaces_complete_spans_and_preserves_unclosed_text() {
+    let mut source = Document::with_version("1.7");
+    let stream = source.add_object(Stream::new(
+        Dictionary::new(),
+        br#"
+        BT /F1 12 Tf 30 117 Td 18 TL
+        /Span << /ActualText <FEFF00660069> >> BDC /Other BMC (XX) Tj EMC EMC (sh) Tj
+        T* /Span /Label BDC (aa) Tj (bb) Tj EMC
+        T* (pre) Tj /Span << /ActualText () >> BDC (-) Tj EMC
+        T* /Span << /ActualText (ignored) >> BDC (visible) Tj ET
+    "#
+        .to_vec(),
+    ));
+    let doc = pdf(
+        stream,
+        dictionary! {
+            "Font" => dictionary! { "F1" => simple_font("Helvetica") },
+            "Properties" => dictionary! { "Label" => dictionary! { "ActualText" => lopdf::text_string("Łódź") } },
+        },
+        Dictionary::new(),
+        source,
+    );
+    let layout = extract_from_bytes(&bytes(doc)).unwrap();
+    assert_eq!(layout.full_text(), "fish\nŁódź\npre\nvisible");
+}

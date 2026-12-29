@@ -2,9 +2,7 @@
 
 # nosco
 
-Pure-Rust scholarly PDF and bibliographic extraction engine compatible with [GROBID](https://github.com/grobidOrg/grobid) 0.9.1 CRF models. It runs the full pipeline in one native process and processes PDFs about 10× as fast as upstream GROBID in the benchmark below.
-
-v0.2.0 improves header extraction with embedded PDF metadata fallbacks, adds support for editors, organizational authors, and ISBNs, and speeds up PDF processing. Header-only mode loads only the models it needs.
+Nosco is a Rust engine for extracting scholarly documents and bibliographic metadata with [GROBID](https://github.com/grobidOrg/grobid) 0.9.1 CRF models. The entire pipeline runs in one process. Header-only mode loads only the models it needs.
 
 ## Usage
 
@@ -48,23 +46,47 @@ let json = doc.to_json_pretty()?;
 let tei = doc.to_tei_xml(&TeiOptions::default())?;
 ```
 
-## Benchmark
+## Benchmarks
 
-Full-text extraction on 140 scholarly PDFs (3,146 pages; arXiv, Nature OA, PLOS, BMC/Springer, OpenAlex), with four workers on an AMD EPYC Rome VM and consolidation disabled. Extraction scores and reference counts use the 139 PDFs with valid reference metadata.
+### Extraction quality on 313 PDFs
 
-| Metric | `nosco` v0.2.0 | `grobid/grobid:0.9.1-crf` |
-| :--- | ---: | ---: |
-| Startup | 315 ms | 38.6 s |
-| Wall time | 18.7 s (7.49 PDF/s) | 194.5 s (0.72 PDF/s) |
-| Median / p95 latency | 403 ms / 1.42 s | 3.83 s / 12.60 s |
-| Peak memory | 346.0 MiB | 5,464.1 MiB |
-| Title mean similarity (blank) | 98.0% (1) | 96.9% (2) |
-| Author F1 | 92.8% | 94.5% |
-| Abstract F1 | 89.6% | 86.5% |
-| Publisher DOIs | 50/50 | 45/50 |
-| References | 7,115 | 7,098 |
+Nosco v0.4.2 scored higher than GROBID on title similarity, author surname F1 and abstract token F1. Both systems used the GROBID 0.9.1 CRF models with consolidation disabled.
 
-Startup measures nosco model load and GROBID container readiness. Memory measures nosco process peak RSS and GROBID peak sampled container usage.
+Nosco processed all 313 PDFs (6,999 pages) across 20 groups including arXiv, ACL Anthology, PMLR, eLife, Frontiers, MDPI and bioRxiv. We used these papers to tune extraction, so these results do not measure performance on unseen papers.
+
+| Metric                      | Nosco v0.4.2 | GROBID 0.9.1 CRF |
+| :-------------------------- | -----------: | ---------------: |
+| Mean title similarity (312) |    **99.2%** |            96.9% |
+| Missing titles              |        **0** |                5 |
+| Author surname F1 (310)     |    **95.0%** |            91.1% |
+| Abstract token F1 (277)     |    **94.5%** |            84.8% |
+| Exact DOI matches           |      139/215 |          132/215 |
+| References extracted (312)  |       17,632 |           18,115 |
+
+Nosco v0.4.2 uses PDF text and page layout to distinguish running headers from titles, recover author names below the title and filter out affiliations, credentials and acknowledgements. It also removes manuscript line numbers, skips editorial boxes and recovers abstract text across layout breaks.
+
+We excluded one mismatched metadata record and scored each field only where reference data was available. Title similarity takes the larger of normalized character sequence similarity and token F1. Author and abstract scores average per-paper multiset F1. Some preprint records list a later journal DOI. Reference counts measure volume only.
+
+### Full-text performance on 313 PDFs
+
+We benchmarked local release builds of Nosco v0.4.2 on the same corpus with four workers on a shared x86-64 Linux VM.
+
+| CLI target           |        Runs | Wall time | Throughput (PDF/s) |  Peak RSS |
+| :------------------- | ----------: | --------: | -----------------: | --------: |
+| Linux musl (static)  |           1 |   37.78 s |               8.28 | 364.7 MiB |
+| Linux glibc (native) | 3 (medians) |   30.89 s |              10.13 | 405.5 MiB |
+
+To measure full-text throughput on your own PDFs, run the following command.
+
+```bash
+nosco bench ./pdfs --models ./assets --mode fulltext --jobs 4
+```
+
+#### Linux allocator experiment
+
+On Linux musl, switching only the allocator to mimalloc gave a **2.37× speedup**. Median wall time fell from 17.01 s to 7.17 s and median peak RSS rose from 162 to 262 MiB. We ran each configuration three times with four workers on the same 40 PDFs (945 pages, two papers per group).
+
+The Nosco v0.4.2 CLI uses mimalloc only on Linux musl. The glibc timings overlapped, so glibc retains its system allocator. Applications using the Rust library choose their own allocator.
 
 ## Why It's Fast
 

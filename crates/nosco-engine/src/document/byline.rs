@@ -18,15 +18,15 @@ pub(super) fn find(text: &str) -> Option<Byline<'_>> {
     static ROW: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?m)^((?:(?:\p{Lu}[\p{Lu}’'-]+|(?:\p{Lu}\.)+) ){1,4}\p{Lu}[\p{Lu}’'-]+)",
-            r"[ \n](\p{Lu}\p{Ll}[^\n]*)$",
+            r"[ \n](\p{Lu}\p{Ll}[^\n]*(?:\n[^\n]+@[^\n]+|\n\p{Lu}\p{Ll}[^\n]*){0,2})$",
         ))
         .unwrap()
     });
     static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:University|Universität|Université|College|Institute|School|Academy|Centre|Center)\b").unwrap()
+        Regex::new(r"\b(?:University|Universität|Université|Ecole|École|College|Institute|School|Academy|Centre|Center|Laboratory|Department|Faculty|Hospital)\b").unwrap()
     });
     static GROUP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:GROUP|TEAM|CONSORTIUM|COLLABORATION|COMMITTEE|UNIVERSITY|INSTITUTE|DEPARTMENT|RESEARCH NOTE)\b").unwrap()
+        Regex::new(r"\b(?:GROUP|TEAM|CONSORTIUM|COLLABORATION|COMMITTEE|UNIVERSITY|INSTITUTE|DEPARTMENT|RESEARCH NOTE|EDITED BY|REVIEWED BY|HANDLING EDITOR|ACADEMIC EDITOR)\b").unwrap()
     });
 
     let end: usize = text
@@ -102,6 +102,11 @@ mod tests {
         .unwrap();
         assert_eq!(byline.rows[0].0.full_name(), "Éva-Marie O’Neill");
         assert_eq!(byline.rows[1].0.full_name(), "J. C.W. García-López");
+    }
+
+    #[test]
+    fn sidebar_labels_are_not_contributors() {
+        assert!(find("EDITED BY\nJane Smith\nDublin City University\nREVIEWED BY\nAlex Lee\nUniversity of Madrid").is_none());
     }
 
     #[test]
