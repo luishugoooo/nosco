@@ -216,6 +216,7 @@ pub(super) fn select_header_evidence(
         ));
         candidates.extend(recovered.map(|title| (40, title)));
     } else {
+        let page_titles: Vec<String> = candidate_pages().filter_map(page_title).collect();
         let modeled = modeled
             .map(|title| {
                 if let Some(value) = embedded.into_iter().flatten().find(|value| {
@@ -226,13 +227,46 @@ pub(super) fn select_header_evidence(
                     restore_tracked_title(title, |word| lexicon.in_dictionary(word))
                 }
             })
-            .filter(title_ok);
+            .filter(title_ok)
+            .map(|title| {
+                // If the header CRF captured only a partial line of a multi-line title,
+                // expand to the full page-recovered title when it strictly contains
+                // the CRF title as a prefix or suffix. Avoid expanding complete titles
+                // into journal masthead prefixes.
+                let m_norm = alphanumeric_key(&title);
+                // The model can include a journal masthead or footer. Trust
+                // the embedded title when it accounts for most of the text
+                // and removes a prefix, never just a possible subtitle.
+                if let Some(article) = embedded_titles.iter().find(|t| {
+                    let key = alphanumeric_key(t);
+                    key.len() >= 16
+                        && (key.len() * 2 >= m_norm.len() || m_norm.starts_with("journalof"))
+                        && (key == m_norm || m_norm.find(&key).is_some_and(|offset| offset > 0))
+                }) {
+                    return article.clone();
+                }
+                let words = title.split_whitespace().count();
+                let looks_truncated = words <= 6
+                    || title.chars().next().is_some_and(char::is_lowercase)
+                    || title.ends_with([':', '-', '–', '—']);
+                if m_norm.len() >= 8
+                    && let Some(full) = page_titles.iter().find(|cand| {
+                        let c_norm = alphanumeric_key(cand);
+                        let matches_embedded = embedded_titles
+                            .iter()
+                            .any(|e| alphanumeric_key(e) == c_norm);
+                        (looks_truncated || matches_embedded)
+                            && c_norm.len() > m_norm.len() + 3
+                            && c_norm.len() <= m_norm.len() * 4
+                            && (c_norm.starts_with(&m_norm) || c_norm.ends_with(&m_norm))
+                    })
+                {
+                    return full.clone();
+                }
+                title
+            });
         candidates.extend(modeled.map(|title| (50, title)));
-        candidates.extend(
-            candidate_pages()
-                .filter_map(page_title)
-                .map(|title| (40, title)),
-        );
+        candidates.extend(page_titles.into_iter().map(|title| (40, title)));
         candidates.extend(
             frontmatter
                 .edited_title_page()
@@ -240,6 +274,28 @@ pub(super) fn select_header_evidence(
         );
     }
     candidates.extend(embedded_titles.iter().cloned().map(|title| (20, title)));
+    // A repository cover can corroborate an otherwise unremarkable
+    // body-size title on the first page of the manuscript.
+    if candidates.is_empty()
+        && let Some(page) = frontmatter.primary()
+        && page > 1
+        && repository_cover(frontmatter.text(1))
+    {
+        let cover = frontmatter.text(1).to_lowercase();
+        if let Some(title) = frontmatter
+            .text(page)
+            .lines()
+            .take(10)
+            .map(str::trim)
+            .find(|line| {
+                line.split_whitespace().count() >= 5
+                    && plausible_title(line)
+                    && cover.contains(&line.to_lowercase())
+            })
+        {
+            candidates.push((10, title.to_string()));
+        }
+    }
 
     let identifier_candidates = apply_identifiers(header, layout, frontmatter, links, raw);
     if let Some((_, title)) = frontmatter

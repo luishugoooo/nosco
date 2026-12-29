@@ -1,3 +1,8 @@
+// Avoid allocator contention across Rayon workers in the static Linux CLI.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod eval;
 mod schema;
 mod serve;

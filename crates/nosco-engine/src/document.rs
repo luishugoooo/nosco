@@ -1,6 +1,11 @@
+mod abstracts;
 mod byline;
 mod evidence;
 mod frontmatter;
+mod header_lines;
+
+use abstracts::*;
+use header_lines::*;
 
 use evidence::{finish_publication_date, select_header_evidence};
 pub use evidence::{inspect_layout, inspect_pdf_bytes, inspect_pdf_file};
@@ -450,6 +455,9 @@ impl Engine {
         let mut venue_spans = Vec::new();
         let mut title_page = None;
         let raw = render(layout, &indices, self.lexicon(), true);
+        let dominant_font = layout.dominant_font_size().max(9.0);
+        let (sidebar_roles, ack_blocks) =
+            classify_header_lines(layout, &indices, self.lexicon(), dominant_font);
 
         // Keep the entire byline together. The header model can label
         // names between two universities as part of the affiliation.
@@ -489,12 +497,25 @@ impl Engine {
             }
             match span.tag {
                 "<title>" => {
-                    let selected_title = title_tokens(layout, selected);
-                    let title_text = (selected_title.len() != selected.len())
-                        .then(|| render(layout, selected_title, self.lexicon(), false).text);
-                    let stripped = strip_crossmark(title_text.as_deref().unwrap_or(value));
+                    let normal_title: Vec<usize> = selected
+                        .iter()
+                        .enumerate()
+                        .filter(|&(offset, _)| {
+                            sidebar_roles[first_row + offset] == HeaderSidebarRole::Normal
+                        })
+                        .map(|(_, &tok)| tok)
+                        .collect();
+                    if normal_title.is_empty() {
+                        continue;
+                    }
+                    let selected_title = title_tokens(layout, &normal_title);
+                    if selected_title.is_empty() {
+                        continue;
+                    }
+                    let title_text = render(layout, selected_title, self.lexicon(), false).text;
+                    let stripped = strip_crossmark(&title_text);
                     let cleaned = clean_title(&stripped);
-                    let page = layout.tokens[selected[0]].page;
+                    let page = layout.tokens[selected_title[0]].page;
                     if title_page.is_none_or(|first| first == page)
                         && plausible_title(clean(cleaned))
                     {
@@ -517,11 +538,64 @@ impl Engine {
                     ));
                 }
                 "<author>" => {
-                    let names = render_author_tokens(layout, selected, self.lexicon());
-                    if !names.trim().is_empty() {
-                        let people = self.parse_names(&names, ModelKind::NameHeader, scratch)?;
-                        author_positions.extend(author_boxes(layout, selected, &people));
-                        header.authors.extend(people);
+                    let mut article_authors = Vec::new();
+                    let mut sidebar_editors = Vec::new();
+                    for (offset, &tok_idx) in selected.iter().enumerate() {
+                        match sidebar_roles[first_row + offset] {
+                            HeaderSidebarRole::Normal => article_authors.push(tok_idx),
+                            HeaderSidebarRole::Editor => sidebar_editors.push(tok_idx),
+                            HeaderSidebarRole::Skip => {}
+                        }
+                    }
+                    if !sidebar_editors.is_empty() {
+                        let names = render_author_tokens(layout, &sidebar_editors, self.lexicon());
+                        let names = EDITOR_LABEL.replace_all(&names, "");
+                        if !names.trim().is_empty() {
+                            header.editors.extend(self.parse_names(
+                                clean(&names),
+                                ModelKind::NameHeader,
+                                scratch,
+                            )?);
+                        }
+                    }
+                    if !article_authors.is_empty() {
+                        let filtered: Vec<usize> = article_authors
+                            .chunk_by(|&a, &b| !new_line(&layout.tokens[a], &layout.tokens[b]))
+                            .filter(|line| {
+                                let tok = &layout.tokens[line[0]];
+                                if ack_blocks.contains(&tok.block_idx) {
+                                    return false;
+                                }
+                                // Once authors and the abstract have already been seen on
+                                // the title page, small-font or bottom-of-page lines tagged
+                                // as <author> are almost always footnote acknowledgements.
+                                if !abstract_indices.is_empty() && !header.authors.is_empty() {
+                                    let page_h = layout
+                                        .pages
+                                        .get(tok.page.saturating_sub(1))
+                                        .map_or(792.0, |p| p.height.max(1.0));
+                                    let lsize = line_font_size(layout, tok.line_idx);
+                                    if tok.bbox.y >= page_h * 0.62
+                                        || (lsize > 0.0 && lsize < dominant_font * 0.94)
+                                    {
+                                        return false;
+                                    }
+                                }
+                                true
+                            })
+                            .flatten()
+                            .copied()
+                            .collect();
+                        if !filtered.is_empty() {
+                            let names = render_author_tokens(layout, &filtered, self.lexicon());
+                            if !names.trim().is_empty() {
+                                let mut people =
+                                    self.parse_names(&names, ModelKind::NameHeader, scratch)?;
+                                people.retain(|p| !looks_like_institution_name(&p.full_name()));
+                                author_positions.extend(author_boxes(layout, &filtered, &people));
+                                header.authors.extend(people);
+                            }
+                        }
                     }
                 }
                 "<editor>" => {
@@ -537,7 +611,9 @@ impl Engine {
                     ..Default::default()
                 }),
                 "<affiliation>" | "<address>" => affiliation.extend_from_slice(selected),
-                "<abstract>" => abstract_indices.extend_from_slice(selected),
+                "<abstract>" => {
+                    abstract_indices.extend_from_slice(selected);
+                }
                 "<keyword>" => header.keywords.extend(
                     KEYWORDS
                         .replace(value, "")
@@ -583,8 +659,14 @@ impl Engine {
             }
         }
         if !abstract_indices.is_empty() {
-            let trimmed = trim_abstract_column_bleed(layout, &abstract_indices);
-            let raw_abs = render(layout, trimmed, self.lexicon(), false).text;
+            let trimmed = trim_pre_abstract_box(layout, &abstract_indices);
+            let trimmed = trim_post_abstract_body_heading(layout, trimmed, self.lexicon());
+            let trimmed = trim_abstract_column_bleed(layout, trimmed);
+            let mut tokens = strip_manuscript_numbers(layout, trimmed);
+            if trimmed.last() == abstract_indices.last() {
+                complete_broken_abstract(segments, &mut tokens);
+            }
+            let raw_abs = render(layout, &tokens, self.lexicon(), false).text;
             let stripped = strip_crossmark(&ABSTRACT.replace(&raw_abs, ""));
             if plausible_abstract(clean(&stripped)) {
                 append(&mut header.abstract_text, clean(&stripped));
@@ -632,10 +714,10 @@ impl Engine {
         if frontmatter.book_metadata.is_none()
             && let Some((_, editor_line)) = frontmatter.edited_title_page()
         {
-            let editor_keys = email_key(&editor_line);
+            let editor_keys = alphanumeric_key(&editor_line);
             let mut index = 0;
             while index < header.authors.len() {
-                let key = email_key(&header.authors[index].full_name());
+                let key = alphanumeric_key(&header.authors[index].full_name());
                 if !key.is_empty() && editor_keys.contains(&key) {
                     header.editors.push(header.authors.remove(index));
                 } else {
@@ -673,6 +755,32 @@ impl Engine {
         {
             header.authors = self.parse_names(&names, ModelKind::NameHeader, scratch)?;
         }
+        // Article bylines in a multi-column grid can be tagged as editors.
+        // Reclassify only if the page has an abstract, no explicit editorial
+        // credit and the names are confirmed immediately below the title.
+        if header.authors.is_empty()
+            && !header.editors.is_empty()
+            && header.abstract_text.is_some()
+            && frontmatter.book_metadata.is_none()
+            && frontmatter.edited_title_page().is_none()
+            && !EDITOR_LABEL.is_match(&raw.text)
+            && let Some(title) = header.title.as_deref()
+            && let Some(page) = candidate_pages().next()
+            && let Some(names) =
+                recover_authors_below_title(layout, segments, page, title, self.lexicon())
+            && alphanumeric_key(&names)
+                == header
+                    .editors
+                    .iter()
+                    .map(|p| alphanumeric_key(&p.full_name()))
+                    .collect::<String>()
+        {
+            let people = self.parse_names(&names, ModelKind::NameHeader, scratch)?;
+            if !people.is_empty() {
+                header.authors = people;
+                header.editors.clear();
+            }
+        }
         if header.authors.is_empty() && header.editors.is_empty() {
             if let Some(creators) = layout.metadata.xmp.get("dc:creator") {
                 for name in creators
@@ -690,6 +798,17 @@ impl Engine {
                 && plausible_metadata_author(names)
             {
                 header.authors = self.parse_names(names, ModelKind::NameHeader, scratch)?;
+            }
+            if header.authors.is_empty()
+                && let Some(title) = header.title.as_deref()
+                && let Some(primary) = frontmatter.primary()
+                && let Some(page) = layout.page(primary)
+                && let Some(names) =
+                    recover_authors_below_title(layout, segments, page, title, self.lexicon())
+            {
+                let mut people = self.parse_names(&names, ModelKind::NameHeader, scratch)?;
+                people.retain(|p| !looks_like_institution_name(&p.full_name()));
+                header.authors = people;
             }
         }
         dedup_authors(&mut header.authors);
@@ -1410,7 +1529,9 @@ fn detect_furniture_and_badges(
     let mut badge = vec![false; n];
     let mut key_pages: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut margin_key_pages: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut running_size: HashMap<String, f64> = HashMap::new();
     let mut line_keys: Vec<(String, bool)> = Vec::with_capacity(n);
+    let dominant = layout.dominant_font_size().max(9.0);
 
     for (i, line) in layout.lines.iter().enumerate() {
         let indices: Vec<_> = line
@@ -1437,6 +1558,13 @@ fn detect_furniture_and_badges(
                     .or_default()
                     .insert(line.page);
             }
+            if in_margin && line.page >= 2 {
+                let size = line_font_size(layout, i);
+                if size > 0.0 {
+                    let min = running_size.entry(key.clone()).or_insert(size);
+                    *min = min.min(size);
+                }
+            }
         }
         line_keys.push((key, in_margin));
     }
@@ -1449,6 +1577,16 @@ fn detect_furniture_and_badges(
             let margin_hits = margin_key_pages.get(&key).map_or(0, HashSet::len);
             let total_hits = key_pages.get(&key).map_or(0, HashSet::len);
             if (in_margin && margin_hits >= 2) || total_hits >= 3 {
+                // Keep a prominent title repeated as a smaller running head.
+                if layout.lines[i].page <= 2 {
+                    let size = line_font_size(layout, i);
+                    if (!in_margin && margin_hits >= 2 && total_hits == margin_hits + 1)
+                        || size >= dominant * 1.25
+                        || running_size.get(&key).is_some_and(|s| size >= s * 1.15)
+                    {
+                        continue;
+                    }
+                }
                 furniture[i] = true;
             }
         }
@@ -1576,9 +1714,9 @@ fn recover_lead_abstract_from_page(
         }
         let text = strip_crossmark(&render(layout, &tokens, lexicon, false).text);
         let cleaned = clean(&text);
-        if cleaned.len() >= 300
-            && cleaned.len() <= 3500
-            && cleaned.matches(". ").count() >= 2
+        if (200..=3500).contains(&cleaned.len())
+            && (cleaned.matches(". ").count() >= 2
+                || (cleaned.contains(". ") && cleaned.ends_with(['.', '!', '?'])))
             && best.as_ref().is_none_or(|old| cleaned.len() > old.len())
         {
             best = Some(cleaned.to_owned());
@@ -1676,7 +1814,7 @@ fn recover_end_of_paper_authors(
 fn title_tokens<'a>(layout: &LayoutDocument, mut indices: &'a [usize]) -> &'a [usize] {
     while let Some((&last, rest)) = indices.split_last() {
         let token = &layout.tokens[last];
-        if !matches!(token.text.as_str(), "†" | "‡" | "*")
+        if !matches!(token.text.as_str(), "†" | "‡" | "*" | "∗")
             && !(token.superscript && token.text == "q")
         {
             break;
@@ -1728,8 +1866,17 @@ fn recover_title_from_page(
     page: &PageInfo,
     lexicon: &nosco_lexicon::Lexicon,
 ) -> Option<String> {
+    struct Cand {
+        line_idx: usize,
+        size: f64,
+        bold: bool,
+        y: f64,
+        y2: f64,
+        all_upper: bool,
+        text: String,
+    }
     let dominant = layout.dominant_font_size().max(9.0);
-    let mut candidates: Vec<(usize, f64, String)> = Vec::new();
+    let mut candidates: Vec<Cand> = Vec::new();
     for i in page.line_range.clone() {
         if segments.badge[i] {
             continue;
@@ -1756,8 +1903,6 @@ fn recover_title_from_page(
             continue;
         }
         let small_caps = small_caps_title(layout, toks, lexicon);
-        // Some journals repeat the title in their running headers. A prominent
-        // small-caps title on the title page can share the same furniture key.
         if segments.furniture[i]
             && !small_caps
                 .as_ref()
@@ -1791,36 +1936,117 @@ fn recover_title_from_page(
         let mut sizes: Vec<f64> = toks.iter().map(|&j| layout.tokens[j].font_size).collect();
         sizes.sort_unstable_by(f64::total_cmp);
         let size = small_caps.map_or(sizes[sizes.len() / 2], |(_, size)| size);
+        let bold = toks.iter().filter(|&&j| layout.tokens[j].bold).count() * 2 >= toks.len();
+        let all_upper =
+            trimmed.chars().any(char::is_alphabetic) && !trimmed.chars().any(char::is_lowercase);
         let title = clean_title(trimmed);
         if plausible_title(title) {
-            candidates.push((i, size, title.to_owned()));
+            candidates.push(Cand {
+                line_idx: i,
+                size,
+                bold,
+                y: line.bbox.y,
+                y2: line.bbox.y2(),
+                all_upper,
+                text: title.to_owned(),
+            });
         }
     }
-    let max_size = candidates.iter().map(|(_, s, _)| *s).fold(0.0f64, f64::max);
+    let max_size = candidates.iter().map(|c| c.size).fold(0.0f64, f64::max);
     if max_size < dominant * 1.15 {
+        // AMS-style articles use an all-caps bold title at body font size.
+        if let Some(ams) = candidates.iter().find(|c| {
+            c.size >= dominant * 0.96
+                && c.all_upper
+                && c.text.len() >= 12
+                && c.text.split_whitespace().count() >= 3
+        }) {
+            let mut title = ams.text.clone();
+            let mut previous = ams;
+            for next in candidates
+                .iter()
+                .filter(|c| c.line_idx > ams.line_idx)
+                .take(4)
+            {
+                if next.line_idx != previous.line_idx + 1
+                    || !next.all_upper
+                    || next.bold != ams.bold
+                    || (next.size - ams.size).abs() > 0.5
+                    || next.y - previous.y2 > ams.size
+                {
+                    break;
+                }
+                title.push(' ');
+                title.push_str(&next.text);
+                previous = next;
+            }
+            return Some(title);
+        }
         return None;
     }
     let threshold = max_size * 0.88;
-    let mut parts = Vec::new();
-    let mut started = false;
-    let mut last_line_idx = 0usize;
-    for (line_idx, size, text) in candidates {
-        if size >= threshold {
-            if started && line_idx > last_line_idx + 2 {
-                break;
+    // Group contiguous same-style title lines so a journal masthead banner
+    // (e.g. "sustainability", "Corrections & amendments") doesn't merge with
+    // the actual title lines below it.
+    let mut groups: Vec<Vec<&Cand>> = Vec::new();
+    for cand in &candidates {
+        if cand.size < threshold {
+            // Allow a slightly smaller subtitle immediately following a 1-2 word
+            // giant title (e.g. "Protenix" / "— Advancing Structure Prediction...").
+            if let Some(last_group) = groups.last_mut()
+                && last_group.len() <= 3
+                && last_group[0].text.split_whitespace().count() <= 2
+                && cand.size >= dominant * 1.15
+                && cand.line_idx <= last_group.last().unwrap().line_idx + 2
+                && (cand.text.starts_with(['—', '–', '-', ':']) || last_group.len() >= 2)
+            {
+                last_group.push(cand);
             }
-            started = true;
-            last_line_idx = line_idx;
-            parts.push(text);
-            if parts.len() >= 5 {
-                break;
+            continue;
+        }
+        let can_merge = groups.last().and_then(|g| g.last()).is_some_and(|prev| {
+            cand.line_idx <= prev.line_idx + 2
+                && (cand.size - prev.size).abs() <= prev.size.max(cand.size) * 0.10
+                && cand.bold == prev.bold
+                && (cand.y - prev.y2) <= prev.size * 2.2
+        });
+        if can_merge {
+            let group = groups.last_mut().unwrap();
+            if group.len() < 5 {
+                group.push(cand);
             }
-        } else if started {
-            break;
+        } else {
+            groups.push(vec![cand]);
         }
     }
-    let joined = clean(&parts.join(" ")).to_owned();
-    (joined.len() >= 8 && joined.len() <= 320).then_some(joined)
+    // Prefer the longest plausible group (a masthead logo is 1-2 short words
+    // whereas the real article title is longer).
+    groups
+        .into_iter()
+        .map(|g| {
+            let text = clean(
+                &g.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+            .to_owned();
+            let max_s = g.iter().map(|c| c.size).fold(0.0f64, f64::max);
+            (text, max_s)
+        })
+        .filter(|(t, _)| t.len() >= 8 && t.len() <= 320)
+        .max_by(|(a, sa), (b, sb)| {
+            let wa = a.split_whitespace().count();
+            let wb = b.split_whitespace().count();
+            let a_short = wa <= 2 && a.len() < 24;
+            let b_short = wb <= 2 && b.len() < 24;
+            a_short
+                .cmp(&b_short)
+                .reverse()
+                .then_with(|| sa.total_cmp(sb))
+                .then_with(|| a.len().cmp(&b.len()))
+        })
+        .map(|(t, _)| t)
 }
 
 fn page_text_for_identifiers(
@@ -1886,25 +2112,29 @@ fn dedup_authors(authors: &mut Vec<Person>) {
         let cand_last = candidate
             .last_name
             .as_deref()
-            .map(email_key)
+            .map(alphanumeric_key)
             .unwrap_or_default();
         let cand_first = candidate
             .first_name
             .as_deref()
-            .map(email_key)
+            .map(alphanumeric_key)
             .unwrap_or_default();
         let cand_initial = cand_first.chars().next();
 
         let existing = if cand_last.len() >= 2 {
             result.iter_mut().find(|prev| {
-                let prev_last = prev.last_name.as_deref().map(email_key).unwrap_or_default();
+                let prev_last = prev
+                    .last_name
+                    .as_deref()
+                    .map(alphanumeric_key)
+                    .unwrap_or_default();
                 if prev_last != cand_last {
                     return false;
                 }
                 let prev_first = prev
                     .first_name
                     .as_deref()
-                    .map(email_key)
+                    .map(alphanumeric_key)
                     .unwrap_or_default();
                 let prev_initial = prev_first.chars().next();
                 match (prev_initial, cand_initial) {
@@ -1913,11 +2143,21 @@ fn dedup_authors(authors: &mut Vec<Person>) {
                 }
             })
         } else if !cand_first.is_empty() && cand_last.is_empty() {
-            // Single-token author fragment (e.g. "Grabert" tagged as forename in correspondence).
+            // A correspondence line may repeat just the preceding author's
+            // given name or label a repeated family name as a forename.
+            if result.last().is_some_and(|prev| {
+                prev.last_name.is_some()
+                    && prev.first_name == candidate.first_name
+                    && candidate.affiliation_markers.is_empty()
+                    && candidate.email.is_none()
+                    && candidate.orcid.is_none()
+            }) {
+                continue;
+            }
             result.iter_mut().find(|prev| {
                 prev.last_name
                     .as_deref()
-                    .map(email_key)
+                    .map(alphanumeric_key)
                     .is_some_and(|last| last == cand_first)
             })
         } else {
@@ -2039,21 +2279,36 @@ fn render_author_tokens(
     }
     let mut names = String::new();
     let mut end = 0;
+    let mut prev_tok_idx: Option<usize> = None;
     for (&index, range) in filtered.iter().zip(rendered.offsets) {
         let token = &layout.tokens[index];
+        // Insert an explicit comma between authors separated by a wide horizontal
+        // gap on the same line (e.g. LaTeX \quad / \AND in ACL, ICML, arXiv).
+        let wide_gap = prev_tok_idx.is_some_and(|prev_idx| {
+            let prev = &layout.tokens[prev_idx];
+            prev.page == token.page
+                && prev.line_idx == token.line_idx
+                && !token.superscript
+                && !token.subscript
+                && !matches!(token.text.as_str(), "," | ";" | "and" | "&")
+                && !matches!(prev.text.as_str(), "," | ";" | "and" | "&")
+                && (token.bbox.x - prev.bbox.x2()) >= prev.font_size.max(token.font_size) * 1.15
+        });
+        if wide_gap {
+            names.push_str(&rendered.text[end..range.start]);
+            if !names.trim_end().ends_with([',', ';']) {
+                names.push_str(", ");
+            }
+            end = range.start;
+        }
         if token.superscript && token.text.chars().any(char::is_alphanumeric) {
             names.push_str(&rendered.text[end..range.start]);
             names.push(' ');
-            for ch in rendered.text[range.clone()].chars() {
-                names.push(
-                    ch.to_digit(10)
-                        .and_then(|n| "⁰¹²³⁴⁵⁶⁷⁸⁹".chars().nth(n as usize))
-                        .unwrap_or(ch),
-                );
-            }
+            names.push_str(&rendered.text[range.clone()]);
             names.push(' ');
             end = range.end;
         }
+        prev_tok_idx = Some(index);
     }
     names.push_str(&rendered.text[end..]);
     names
@@ -2115,7 +2370,7 @@ fn link_affiliations(authors: &mut [Person], affiliations: &[Affiliation]) {
     }
 }
 
-fn email_key(name: &str) -> String {
+fn alphanumeric_key(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -2126,12 +2381,12 @@ fn link_emails(authors: &mut [Person], emails: &[String]) {
     let mut unmatched = Vec::new();
     for email in emails {
         let local = email.split_once('@').map_or("", |(local, _)| local);
-        let local = email_key(local.split('+').next().unwrap_or_default());
+        let local = alphanumeric_key(local.split('+').next().unwrap_or_default());
         let mut candidates: Vec<_> = authors
             .iter_mut()
             .filter_map(|author| {
-                let last = email_key(author.last_name.as_deref()?);
-                let first = email_key(author.first_name.as_deref().unwrap_or_default());
+                let last = alphanumeric_key(author.last_name.as_deref()?);
+                let first = alphanumeric_key(author.first_name.as_deref().unwrap_or_default());
                 if author.email.is_some() || last.is_empty() || !local.contains(&last) {
                     return None;
                 }
@@ -2210,6 +2465,68 @@ mod tests {
             });
         }
         layout
+    }
+
+    #[test]
+    fn repeated_running_heads_do_not_hide_the_title() {
+        let title = "Sample Article on Document Layout";
+        let mut layout = page_layout(&[&[title], &[title], &[title]]);
+        layout.tokens[0].font_size = 16.;
+        layout.tokens[1].font_size = 9.;
+        layout.tokens[2].font_size = 9.;
+        let (furniture, _) = detect_furniture_and_badges(&layout, &Default::default());
+        assert_eq!(furniture, [false, true, true]);
+    }
+
+    #[test]
+    fn sidebar_stops_at_main_column() {
+        let mut layout = page_layout(&[&[
+            "EDITED BY",
+            "Alex Smith",
+            "REVIEWED BY",
+            "Jane Jones",
+            "Asha Singh",
+        ]]);
+        layout.lines[4].bbox.x = 150.;
+        let (roles, _) = classify_header_lines(&layout, &[0, 1, 2, 3, 4], &Default::default(), 10.);
+        use HeaderSidebarRole::*;
+        assert!(roles == [Skip, Editor, Skip, Skip, Normal]);
+    }
+
+    #[test]
+    fn abstract_heading_can_be_outside_the_model_span() {
+        let mut lines = vec!["assessment text"; 12];
+        lines.push("Abstract");
+        lines.extend(["article"; 24]);
+        let mut layout = page_layout(&[&lines]);
+        layout.lines[12].token_range = 12..14;
+        layout.tokens[13].line_idx = 12;
+        let mut indices: Vec<_> = (0..12).collect();
+        indices.extend(13..37);
+        assert_eq!(trim_pre_abstract_box(&layout, &indices), &indices[12..]);
+        layout.tokens[12].text = "Results".into();
+        assert_eq!(trim_pre_abstract_box(&layout, &indices), indices);
+    }
+
+    #[test]
+    fn removes_only_sequential_line_numbers() {
+        let mut layout = page_layout(&[&[
+            "17", "one", "18", "two", "19", "three", "20", "four", "21", "five", "22", "Summary",
+            "23", "body",
+        ]]);
+        for (i, t) in layout.tokens.iter_mut().enumerate() {
+            t.line_idx = i / 2;
+        }
+        let indices: Vec<_> = (0..10).collect();
+        assert_eq!(strip_manuscript_numbers(&layout, &indices), [1, 3, 5, 7, 9]);
+        layout.lines[5].token_range = 10..12;
+        let with_gap: Vec<_> = (0..10).chain(12..14).collect();
+        assert_eq!(
+            strip_manuscript_numbers(&layout, &with_gap),
+            [1, 3, 5, 7, 9]
+        );
+        layout.tokens[4].text = "2024".into();
+        assert_eq!(strip_manuscript_numbers(&layout, &indices), indices);
     }
 
     #[test]

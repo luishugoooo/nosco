@@ -307,10 +307,30 @@ impl Engine {
         scratch: &mut DecodeScratch,
         people: &mut Vec<Person>,
     ) -> Result<(), EngineError> {
+        let repaired;
+        let chunk = if chunk.contains('⊘') {
+            repaired = chunk
+                .replace("⊘l", "ł")
+                .replace("L⊘", "Ł")
+                .replace("l⊘", "ł");
+            &repaired
+        } else {
+            chunk
+        };
         let normalized_chunk: String = chunk
             .chars()
             .map(|c| match c {
                 '’' | '‘' | 'ʼ' => '\'',
+                '⁰' if kind == ModelKind::NameHeader => '0',
+                '¹' if kind == ModelKind::NameHeader => '1',
+                '²' if kind == ModelKind::NameHeader => '2',
+                '³' if kind == ModelKind::NameHeader => '3',
+                '⁴' if kind == ModelKind::NameHeader => '4',
+                '⁵' if kind == ModelKind::NameHeader => '5',
+                '⁶' if kind == ModelKind::NameHeader => '6',
+                '⁷' if kind == ModelKind::NameHeader => '7',
+                '⁸' if kind == ModelKind::NameHeader => '8',
+                '⁹' if kind == ModelKind::NameHeader => '9',
                 _ => c,
             })
             .collect();
@@ -360,7 +380,11 @@ impl Engine {
             if !is_name {
                 continue;
             }
-            if is_credential_only(value) {
+            if is_credential_only(value)
+                && (span.tag == "<suffix>"
+                    || person.last_name.is_some()
+                    || (!has_name(&person) && !people.is_empty()))
+            {
                 if has_name(&person) {
                     append(&mut person.suffix, &compact(value));
                 } else if let Some(prev) = people.last_mut() {
@@ -639,17 +663,32 @@ fn is_credential_only(value: &str) -> bool {
     let mut any = false;
     for part in value.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '(' | ')'))
     {
-        let token: String = part
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
+        let trimmed = part.trim_matches('.');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_dot = part.contains('.');
+        let token: String = part.chars().filter(|c| c.is_alphanumeric()).collect();
         if token.is_empty() {
             continue;
         }
         any = true;
+        // Common surnames like "Ma", "Ba", "Do", "Peng", "Meng", "Pe" collide with
+        // degree abbreviations if matched case-insensitively. Require either an
+        // acronym/mixed-case credential form (e.g. "MA", "PhD", "PEng") or periods
+        // (e.g. "M.A.", "P.Eng.").
+        let is_plain_titlecase = {
+            let mut chars = token.chars();
+            chars.next().is_some_and(char::is_uppercase)
+                && chars.clone().next().is_some()
+                && chars.all(char::is_lowercase)
+        };
+        if is_plain_titlecase && !has_dot {
+            return false;
+        }
+        let lower = token.to_ascii_lowercase();
         let known = matches!(
-            token.as_str(),
+            lower.as_str(),
             "md" | "phd"
                 | "pharmd"
                 | "dphil"
@@ -799,6 +838,16 @@ pub(crate) fn markers(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_names_from_professional_credentials() {
+        for name in ["Ma", "Peng", "Meng", "Ba", "Do"] {
+            assert!(!is_credential_only(name), "{name}");
+        }
+        for suffix in ["MA", "PhD", "P.Eng.", "MD, PhD"] {
+            assert!(is_credential_only(suffix), "{suffix}");
+        }
+    }
 
     #[test]
     fn citation_offsets_follow_java_letter_boundaries() {
